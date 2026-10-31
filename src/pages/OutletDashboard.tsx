@@ -4,6 +4,7 @@ import { Order, OutletName } from '../types';
 import { OrderCard } from '../components/OrderCard';
 import { Store, Plus, Search, Printer, MapPin, CheckCircle2, Clock, BellRing, Download, Calendar } from 'lucide-react';
 import { matchesOutlet } from '../lib/outletUtils';
+import { isOrderMissed, normalizeDateToYMD } from '../lib/orderLogic';
 import {
   getTodayDateStr,
   sortOrdersByDeliveryPriority,
@@ -13,11 +14,12 @@ import {
   exportOrdersToCSV
 } from '../lib/timeUtils';
 import { SetOutletLocationModal } from '../components/SetOutletLocationModal';
+import { WhatsAppTemplateType } from '../components/WhatsAppPopup';
 
 interface OutletDashboardProps {
   onViewOrder?: (order: Order) => void;
   onEditOrder?: (order: Order) => void;
-  onWhatsAppOrder?: (order: Order) => void;
+  onWhatsAppOrder?: (order: Order, initialType?: WhatsAppTemplateType) => void;
   onOpenAddModal?: () => void;
   onOpenThermalModal?: () => void;
 }
@@ -34,7 +36,7 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
   const { orders, session, searchQuery, confirmRiderDelivery } = useOMS();
   const isOutletLocked = session?.role === 'outlet' && Boolean(session?.outlet);
   const [selectedOutlet, setSelectedOutlet] = useState<OutletName>(session?.outlet || 'Sector 31');
-  const [statusTab, setStatusTab] = useState<'all' | 'today' | 'active' | 'delivered'>('today');
+  const [statusTab, setStatusTab] = useState<'all' | 'today' | 'active' | 'pending_payment' | 'missed' | 'delivered'>('today');
   const [localSearch, setLocalSearch] = useState('');
   const [isLocationModalOpen, setIsLocationModalOpen] = useState(false);
 
@@ -46,8 +48,7 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
       (o) =>
         matchesOutlet(o.outlet, activeOutlet) &&
         o.status === 'delivered' &&
-        Boolean(o.delivery_confirmation_pending) &&
-        String(o.delivery_type || '').toLowerCase().trim() !== 'pickup'
+        Boolean(o.delivery_confirmation_pending)
     );
   }, [orders, activeOutlet]);
 
@@ -56,10 +57,17 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
       if (!matchesOutlet(o.outlet, activeOutlet)) return false;
 
       if (statusTab === 'today') {
-        const isToday = o.delivery_date === todayStr || (!o.delivery_date && o.order_date === todayStr);
+        const delivDate = normalizeDateToYMD(o.delivery_date || o.order_date || '');
+        const isUnconfirmedRiderDeliv = o.status === 'delivered' && Boolean(o.delivery_confirmation_pending);
+        const isToday = delivDate === todayStr || isUnconfirmedRiderDeliv;
         if (!isToday || isOrderFinalDelivered(o) || o.status === 'cancelled') return false;
       }
       if (statusTab === 'active' && (isOrderFinalDelivered(o) || o.status === 'cancelled')) return false;
+      if (statusTab === 'pending_payment') {
+        const rem = Number(o.remaining_balance) || 0;
+        if (rem <= 0 || o.status === 'cancelled') return false;
+      }
+      if (statusTab === 'missed' && !isOrderMissed(o, todayStr)) return false;
       if (statusTab === 'delivered' && !isOrderFinalDelivered(o)) return false;
 
       const q = (localSearch || searchQuery || '').trim().toLowerCase();
@@ -74,7 +82,7 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
       return true;
     });
 
-    if (statusTab === 'delivered') {
+    if (statusTab === 'delivered' || statusTab === 'missed') {
       return sortDeliveredOrdersRecentFirst(filtered);
     }
 
@@ -84,10 +92,12 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
   const stats = useMemo(() => {
     const allForBranch = (orders || []).filter((o) => matchesOutlet(o.outlet, activeOutlet));
     const activeCount = allForBranch.filter((o) => !isOrderFinalDelivered(o) && o.status !== 'cancelled').length;
+    const pendingPaymentCount = allForBranch.filter((o) => (Number(o.remaining_balance) || 0) > 0 && o.status !== 'cancelled').length;
+    const missedCount = allForBranch.filter((o) => isOrderMissed(o, todayStr)).length;
     const deliveredCount = allForBranch.filter((o) => isOrderFinalDelivered(o)).length;
     const branchRevenue = allForBranch.reduce((s, o) => s + (Number(o.total_amount) || 0), 0);
-    return { total: allForBranch.length, activeCount, deliveredCount, branchRevenue };
-  }, [orders, activeOutlet]);
+    return { total: allForBranch.length, activeCount, pendingPaymentCount, missedCount, deliveredCount, branchRevenue };
+  }, [orders, activeOutlet, todayStr]);
 
   return (
     <div className="space-y-5 px-4 sm:px-6 pt-4 pb-12">
@@ -219,6 +229,8 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
             { id: 'all', label: 'All Branch Orders' },
             { id: 'today', label: 'Today Schedule' },
             { id: 'active', label: 'Pending / Kitchen' },
+            { id: 'pending_payment', label: `Pending Payment (${stats.pendingPaymentCount})` },
+            { id: 'missed', label: `Missed (${stats.missedCount})` },
             { id: 'delivered', label: 'Delivered History' }
           ].map((t) => (
             <button
@@ -236,14 +248,25 @@ export const OutletDashboard: React.FC<OutletDashboardProps> = ({
         </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto">
-          {statusTab === 'delivered' && outletOrders.length > 0 && (
+          {(statusTab === 'delivered' || statusTab === 'pending_payment') && outletOrders.length > 0 && (
             <button
               type="button"
-              onClick={() => exportOrdersToCSV(outletOrders, `Broomies_${activeOutlet.replace(/\s+/g, '_')}_Delivered`)}
+              onClick={() =>
+                exportOrdersToCSV(
+                  outletOrders,
+                  statusTab === 'pending_payment'
+                    ? `Broomies_${activeOutlet.replace(/\s+/g, '_')}_Pending_Payments`
+                    : `Broomies_${activeOutlet.replace(/\s+/g, '_')}_Delivered`
+                )
+              }
               className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export CSV</span>
+              <span>
+                {statusTab === 'pending_payment'
+                  ? `Export Pending Payments (${outletOrders.length})`
+                  : 'Export CSV'}
+              </span>
             </button>
           )}
           <div className="relative flex-1 sm:w-64">

@@ -143,8 +143,6 @@ export const writeBatch = (dbInstance: any) => {
   return {
     set: (docPath: any, data: any, options?: { merge?: boolean }) => {
       const finalPath = typeof docPath === 'string' ? docPath : docPath.ref || String(docPath);
-      // In RTDB, to update specific paths without overwriting, we must structure it carefully,
-      // but for doc-level set/merge, we just place the whole object at the path.
       updatesObj[finalPath] = data;
     },
     delete: (docPath: any) => {
@@ -153,8 +151,16 @@ export const writeBatch = (dbInstance: any) => {
       updatesObj[finalPath] = null; // null deletes the path in RTDB
     },
     commit: async () => {
-      if (Object.keys(updatesObj).length > 0) {
-        await update(ref(db), updatesObj);
+      const entries = Object.entries(updatesObj);
+      if (entries.length === 0) return;
+      const CHUNK_SIZE = 25;
+      for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+        const slice = entries.slice(i, i + CHUNK_SIZE);
+        const chunkPayload: Record<string, any> = {};
+        for (const [k, v] of slice) {
+          chunkPayload[k] = v;
+        }
+        await update(ref(db), chunkPayload);
       }
     }
   };

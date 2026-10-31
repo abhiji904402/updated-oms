@@ -54,6 +54,7 @@ function OMSAppContent() {
   const [viewingOrder, setViewingOrder] = useState<Order | null>(null);
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [whatsAppOrder, setWhatsAppOrder] = useState<Order | null>(null);
+  const [whatsAppInitialType, setWhatsAppInitialType] = useState<'confirm' | 'dispatch' | 'delivered' | 'reminder' | 'pickup'>('confirm');
 
   const liveViewingOrder = React.useMemo(() => {
     if (!viewingOrder) return null;
@@ -90,7 +91,10 @@ function OMSAppContent() {
 
   const handleViewOrder = useCallback((ord: Order) => setViewingOrder(ord), []);
   const handleEditOrder = useCallback((ord: Order) => setEditingOrder(ord), []);
-  const handleWhatsAppOrder = useCallback((ord: Order) => setWhatsAppOrder(ord), []);
+  const handleWhatsAppOrder = useCallback((ord: Order, type?: 'confirm' | 'dispatch' | 'delivered' | 'reminder' | 'pickup') => {
+    setWhatsAppInitialType(type || 'confirm');
+    setWhatsAppOrder(ord);
+  }, []);
 
   // Automatically enforce delivery page for rider role and restricted tabs for outlet role
   React.useEffect(() => {
@@ -214,6 +218,7 @@ function OMSAppContent() {
 
       <WhatsAppPopup
         order={liveWhatsAppOrder}
+        initialType={whatsAppInitialType}
         onClose={() => setWhatsAppOrder(null)}
         onOpenQRScanner={() => {
           setWhatsAppOrder(null);

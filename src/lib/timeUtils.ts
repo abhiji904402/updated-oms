@@ -285,16 +285,14 @@ export function getCountdownInfo(
 
 export function isOrderFinalDelivered(order: Order): boolean {
   if (order.status !== 'delivered') return false;
-  const isPickup = String(order.delivery_type || '').toLowerCase().trim() === 'pickup';
-  if (isPickup) return true;
   return !Boolean(order.delivery_confirmation_pending);
 }
 
 export function sortOrdersByDeliveryPriority(orders: Order[]): Order[] {
   return [...orders].sort((a, b) => {
     // 1. Put Rider-Delivered orders awaiting Admin/Outlet confirmation right at the TOP of Today Orders
-    const aWaitingConfirm = a.status === 'delivered' && Boolean(a.delivery_confirmation_pending) && String(a.delivery_type || '').toLowerCase().trim() !== 'pickup';
-    const bWaitingConfirm = b.status === 'delivered' && Boolean(b.delivery_confirmation_pending) && String(b.delivery_type || '').toLowerCase().trim() !== 'pickup';
+    const aWaitingConfirm = a.status === 'delivered' && Boolean(a.delivery_confirmation_pending);
+    const bWaitingConfirm = b.status === 'delivered' && Boolean(b.delivery_confirmation_pending);
     if (aWaitingConfirm && !bWaitingConfirm) return -1;
     if (!aWaitingConfirm && bWaitingConfirm) return 1;
     if (aWaitingConfirm && bWaitingConfirm) {
@@ -442,7 +440,9 @@ export function exportOrdersToCSV(orders: Order[], filenamePrefix = 'Broomies_De
   if (!orders || orders.length === 0) return;
   const headers = [
     'Order #',
+    'Order Status',
     'Delivery Date',
+    'Scheduled Slot',
     'Delivered Time',
     'Customer Name',
     'Mobile Number',
@@ -464,11 +464,28 @@ export function exportOrdersToCSV(orders: Order[], filenamePrefix = 'Broomies_De
     return `"${str}"`;
   };
 
+  let sumTotal = 0;
+  let sumAdvance = 0;
+  let sumRemaining = 0;
+
   const rows = orders.map((o) => {
     const info = getDeliveryTimeInfo(o);
+    const totalAmt = Number(o.total_amount) || 0;
+    const advAmt = Number(o.advance_amount) || 0;
+    const remBal =
+      o.remaining_balance !== undefined && o.remaining_balance !== null
+        ? Number(o.remaining_balance)
+        : Math.max(0, totalAmt - advAmt);
+
+    sumTotal += totalAmt;
+    sumAdvance += advAmt;
+    sumRemaining += remBal;
+
     return [
       o.order_number,
+      (o.status || 'pending').toUpperCase(),
       o.delivery_date || o.order_date || '',
+      info.expectedFormatted || o.delivery_time_expected || o.order_time || '',
       info.actualFormatted,
       o.customer_name || '',
       o.mobile_number || '',
@@ -476,17 +493,38 @@ export function exportOrdersToCSV(orders: Order[], filenamePrefix = 'Broomies_De
       o.delivery_type || 'delivery',
       `${o.item_type || ''} (${o.quantity || 1})`,
       o.name_on_cake || '',
-      o.total_amount || 0,
-      o.advance_amount || 0,
-      o.remaining_balance || 0,
-      o.payment_type || 'full',
-      o.delivered_by || o.delivery_partner || 'Store Pickup',
+      totalAmt,
+      advAmt,
+      remBal,
+      remBal > 0 ? 'PENDING DUE' : (o.payment_type || 'FULL PAID').toUpperCase(),
+      o.delivered_by || o.delivery_partner || (o.delivery_type === 'pickup' ? 'Store Pickup' : ''),
       o.advance_bill_number || '',
       o.final_bill_number || ''
     ].map(escapeCsv).join(',');
   });
 
-  const csvContent = '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows].join('\n');
+  const totalRow = [
+    'TOTAL SUMMARY',
+    `${orders.length} Orders`,
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    '',
+    sumTotal,
+    sumAdvance,
+    sumRemaining,
+    '',
+    '',
+    '',
+    ''
+  ].map(escapeCsv).join(',');
+
+  const csvContent = '\uFEFF' + [headers.map(escapeCsv).join(','), ...rows, totalRow].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

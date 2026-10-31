@@ -26,6 +26,33 @@ export function isOrderForToday(order: Partial<Order>, todayStr: string = getTod
   return dateToCheck === todayStr;
 }
 
+export function normalizeDateToYMD(dateStr?: string): string {
+  const raw = String(dateStr || '').trim();
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const dmy = raw.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2]}-${dmy[1]}`;
+  return raw;
+}
+
+export function isOrderMissed(order: Partial<Order>, todayStr: string = getTodayDateStr()): boolean {
+  if (!order) return false;
+  // Exclude orders already marked as delivered/picked up or cancelled
+  if (
+    order.status === 'delivered' ||
+    order.status === 'cancelled' ||
+    Boolean(order.rider_delivered) ||
+    isOrderFinalDelivered(order as Order)
+  ) {
+    return false;
+  }
+  if (order.status === 'missed') {
+    return true;
+  }
+  const delivDate = normalizeDateToYMD(order.delivery_date || order.order_date);
+  return Boolean(delivDate && delivDate < todayStr);
+}
+
 export function isPaymentPending(order: Partial<Order>): boolean {
   if (!order || order.status !== 'delivered') return false;
   if (!isOrderFinalDelivered(order as Order)) return false;

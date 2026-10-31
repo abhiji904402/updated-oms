@@ -20,24 +20,23 @@ import { useOMSCard } from '../lib/store';
 import { getCountdownInfo, getDeliveryTimeInfo, formatTo12Hour } from '../lib/timeUtils';
 import { getDeliveredByDisplayName } from '../lib/orderLogic';
 import { printThermalReceipts } from '../lib/thermalPrint';
-import { formatWhatsAppPhone, renderWhatsAppTemplate } from './WhatsAppPopup';
+import { formatWhatsAppPhone, renderWhatsAppTemplate, WhatsAppTemplateType } from './WhatsAppPopup';
 
 export interface OrderCardProps {
   order: Order;
   onView?: (order: Order) => void;
   onEdit?: (order: Order) => void;
-  onWhatsApp?: (order: Order) => void;
+  onWhatsApp?: (order: Order, initialType?: WhatsAppTemplateType) => void;
 }
 
-const DELAY_REASONS = [
-  '1. Kitchen / Preparation Delay',
-  '2. Cake Customization / Design Time',
-  '3. Delivery Person Not Available',
-  '4. Traffic / Weather / Route Issue',
-  '5. Customer Requested Late Delivery',
-  '6. Address / Contact Issue',
-  '7. Outlet Rush / High Order Volume'
+export const DELAY_REASONS = [
+  '1. Customer Change the Time',
+  '2. Kitchen Preparation Delay',
+  '3. Outlet Rush',
+  '4. Delay to Traffic',
+  '5. Delivery Person Not Available'
 ];
+export const CUSTOM_DELAY_VALUE = '__custom__';
 
 // Single shared 30s ticker across all mounted active OrderCards (avoids 30+ individual intervals)
 const tickListeners = new Set<() => void>();
@@ -59,37 +58,39 @@ function subscribeToSharedTick(cb: () => void) {
   };
 }
 
-export const AutoConfirmTimer: React.FC<{ actualDeliveryTime?: string | null }> = ({ actualDeliveryTime }) => {
-  const [remainingText, setRemainingText] = useState<string>('');
+export const AutoConfirmTimer: React.FC<{ actualDeliveryTime?: string | null; onExpire?: () => void }> = ({ actualDeliveryTime, onExpire }) => {
+  const [remainingText, setRemainingText] = useState<string>('30:00');
+  const expiredTriggeredRef = React.useRef(false);
 
   useEffect(() => {
-    if (!actualDeliveryTime) {
-      setRemainingText('30m SLA');
-      return;
-    }
+    expiredTriggeredRef.current = false;
+  }, [actualDeliveryTime]);
+
+  useEffect(() => {
+    const startMs = actualDeliveryTime ? new Date(actualDeliveryTime).getTime() : Date.now();
+    const safeStartMs = isNaN(startMs) ? Date.now() : startMs;
 
     const updateTimer = () => {
-      const delivMs = new Date(actualDeliveryTime).getTime();
-      if (isNaN(delivMs)) {
-        setRemainingText('30m SLA');
-        return;
-      }
-      const deadline = delivMs + 30 * 60 * 1000;
+      const deadline = safeStartMs + 30 * 60 * 1000;
       const diff = Math.max(0, deadline - Date.now());
       const mins = Math.floor(diff / 60000);
       const secs = Math.floor((diff % 60000) / 1000);
-      setRemainingText(`${mins}m ${secs.toString().padStart(2, '0')}s`);
+      setRemainingText(`${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`);
+      if (diff <= 0 && !expiredTriggeredRef.current) {
+        expiredTriggeredRef.current = true;
+        if (onExpire) onExpire();
+      }
     };
 
     updateTimer();
     const id = setInterval(updateTimer, 1000);
     return () => clearInterval(id);
-  }, [actualDeliveryTime]);
+  }, [actualDeliveryTime, onExpire]);
 
   return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-950/90 text-amber-300 border border-amber-700/60">
-      <Clock className="w-2.5 h-2.5 animate-spin" />
-      <span>Auto-confirm in {remainingText}</span>
+    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-black bg-amber-950/95 text-amber-300 border border-amber-500/70 shadow-sm font-mono">
+      <Clock className="w-3 h-3 text-amber-400 animate-spin" />
+      <span>Auto-Confirm: {remainingText}</span>
     </span>
   );
 };
@@ -111,6 +112,14 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   const [advBillInput, setAdvBillInput] = useState(order.advance_bill_number && order.advance_bill_number !== 'N/A' ? order.advance_bill_number : '');
   const [finalBillInput, setFinalBillInput] = useState(order.final_bill_number && order.final_bill_number !== 'N/A' ? order.final_bill_number : '');
   const [previewImageOpen, setPreviewImageOpen] = useState(false);
+  const [sendingWaType, setSendingWaType] = useState<string | null>(null);
+  const [sentWaType, setSentWaType] = useState<string | null>(null);
+  const [isCustomReasonMode, setIsCustomReasonMode] = useState<boolean>(() =>
+    Boolean(order.late_reason && !DELAY_REASONS.includes(order.late_reason))
+  );
+  const [customReasonInput, setCustomReasonInput] = useState<string>(() =>
+    order.late_reason && !DELAY_REASONS.includes(order.late_reason) ? order.late_reason : ''
+  );
   const [, setLiveTick] = useState(0);
 
   useEffect(() => {
@@ -126,10 +135,23 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
     setFinalBillInput(order.final_bill_number && order.final_bill_number !== 'N/A' ? order.final_bill_number : '');
   }, [order.final_bill_number]);
 
+  useEffect(() => {
+    if (!order.late_reason) {
+      setCustomReasonInput('');
+    } else if (DELAY_REASONS.includes(order.late_reason)) {
+      setIsCustomReasonMode(false);
+      setCustomReasonInput('');
+    } else {
+      setIsCustomReasonMode(true);
+      setCustomReasonInput(order.late_reason);
+    }
+  }, [order.late_reason]);
+
   const isSelected = Boolean(selectedOrderIds?.includes(order.id));
   const countdown = getCountdownInfo(order);
   const timeInfo = getDeliveryTimeInfo(order);
   const deliveredByDisplay = getDeliveredByDisplayName(order);
+  const isPickupOrder = String(order.delivery_type || '').toLowerCase().trim() === 'pickup';
 
   const totalVal = Number(order.total_amount) || 0;
   const pType = String(order.payment_type || 'due').toLowerCase().trim();
@@ -140,7 +162,7 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   const attachedPhoto = (order.item_image_url && !order.item_image_url.startsWith('[') ? order.item_image_url : '') ||
     (order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') ? order.delivery_photo_url : '');
 
-  const addressDisplay = order.delivery_type === 'pickup'
+  const addressDisplay = isPickupOrder
     ? 'In-Store Pickup'
     : (order.address || order.delivery_address || 'Local Delivery');
 
@@ -229,7 +251,20 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   const handleDelayReasonChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     e.stopPropagation();
     const reason = e.target.value;
+    if (reason === CUSTOM_DELAY_VALUE) {
+      setIsCustomReasonMode(true);
+      return;
+    }
+    setIsCustomReasonMode(false);
+    setCustomReasonInput('');
     updateOrder(order.id, { late_reason: reason });
+  };
+
+  const handleSaveCustomReason = () => {
+    const trimmed = customReasonInput.trim();
+    if (trimmed !== (order.late_reason || '')) {
+      updateOrder(order.id, { late_reason: trimmed });
+    }
   };
 
   const handlePrintSingle = (e: React.MouseEvent) => {
@@ -239,6 +274,8 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
 
   const handleQuickWA = async (e: React.MouseEvent, type: 'confirm' | 'dispatch' | 'reminder' | 'pickup') => {
     e.stopPropagation();
+    if (sendingWaType) return;
+    setSendingWaType(type);
     const cleanPhone = formatWhatsAppPhone(order.mobile_number);
     const msg = renderWhatsAppTemplate(type, order);
 
@@ -256,18 +293,28 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
         })
       });
       const data = await res.json();
-      if (res.ok && data.success) {
-        if (data.queued) {
-          showNotification(`📦 Order #${order.order_number} ${type} message saved in Outbox (will auto-send when WhatsApp is linked)`);
-        } else {
-          showNotification(`⚡ WhatsApp ${type} message sent automatically to +${cleanPhone}!`);
+      setSendingWaType(null);
+      if (res.ok && data.success && !data.queued) {
+        setSentWaType(type);
+        setTimeout(() => setSentWaType((curr) => (curr === type ? null : curr)), 2500);
+        showNotification(`⚡ WhatsApp ${type.toUpperCase()} message sent automatically to +${cleanPhone}!`);
+        return;
+      }
+      if (data.queued) {
+        setSentWaType(type);
+        setTimeout(() => setSentWaType((curr) => (curr === type ? null : curr)), 2500);
+        showNotification(`📦 Order #${order.order_number} ${type.toUpperCase()} queued in Outbox — opening WhatsApp sender!`);
+        if (onWhatsApp) {
+          onWhatsApp(order, type);
         }
         return;
       }
-    } catch {}
+    } catch {
+      setSendingWaType(null);
+    }
 
     if (onWhatsApp) {
-      onWhatsApp(order);
+      onWhatsApp(order, type);
     }
   };
 
@@ -376,7 +423,9 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                   <option value="pending" className="bg-slate-900 text-rose-300">PENDING</option>
                   <option value="processing" className="bg-slate-900 text-amber-300">PROCESSING</option>
                   <option value="out_for_delivery" className="bg-slate-900 text-blue-300">OUT FOR DELIVERY</option>
-                  <option value="delivered" className="bg-slate-900 text-emerald-300">DELIVERED</option>
+                  <option value="delivered" className="bg-slate-900 text-emerald-300">
+                    {isPickupOrder ? 'PICKUP' : 'DELIVERED'}
+                  </option>
                   <option value="on_hold" className="bg-slate-900 text-purple-300">ON HOLD</option>
                   <option value="cancelled" className="bg-slate-900 text-slate-400">CANCELLED</option>
                   <option value="missed" className="bg-slate-900 text-rose-400">MISSED</option>
@@ -530,38 +579,45 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
               </div>
 
               {/* Row 7: WA Quick Buttons */}
-              <div className="flex items-center gap-2 flex-wrap">
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="flex items-center gap-2 flex-wrap"
+              >
                 <span className="text-[11px] font-bold text-slate-400">WA Quick:</span>
                 <button
                   type="button"
+                  disabled={sendingWaType === 'confirm'}
                   onClick={(e) => handleQuickWA(e, 'confirm')}
-                  className="px-2.5 py-1 rounded-lg bg-[#0c2924] hover:bg-emerald-900 border border-emerald-500/50 text-emerald-300 text-[11px] font-bold transition cursor-pointer"
+                  className="px-2.5 py-1 rounded-lg bg-[#0c2924] hover:bg-emerald-900 border border-emerald-500/50 text-emerald-300 text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1"
                 >
-                  Confirm
+                  {sendingWaType === 'confirm' ? 'Sending...' : sentWaType === 'confirm' ? '✓ Sent' : 'Confirm'}
                 </button>
                 {String(order.delivery_type || '').toLowerCase().trim() === 'pickup' ? (
                   <button
                     type="button"
+                    disabled={sendingWaType === 'pickup'}
                     onClick={(e) => handleQuickWA(e, 'pickup')}
-                    className="px-2.5 py-1 rounded-lg bg-[#241342] hover:bg-purple-900 border border-purple-500/50 text-purple-300 text-[11px] font-bold transition cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg bg-[#241342] hover:bg-purple-900 border border-purple-500/50 text-purple-300 text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1"
                   >
-                    🛍️ Ready for Pickup
+                    {sendingWaType === 'pickup' ? 'Sending...' : sentWaType === 'pickup' ? '✓ Sent' : '🛍️ Ready for Pickup'}
                   </button>
                 ) : (
                   <button
                     type="button"
+                    disabled={sendingWaType === 'dispatch'}
                     onClick={(e) => handleQuickWA(e, 'dispatch')}
-                    className="px-2.5 py-1 rounded-lg bg-[#122244] hover:bg-blue-900 border border-blue-500/50 text-blue-300 text-[11px] font-bold transition cursor-pointer"
+                    className="px-2.5 py-1 rounded-lg bg-[#122244] hover:bg-blue-900 border border-blue-500/50 text-blue-300 text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1"
                   >
-                    Dispatch
+                    {sendingWaType === 'dispatch' ? 'Sending...' : sentWaType === 'dispatch' ? '✓ Sent' : 'Dispatch'}
                   </button>
                 )}
                 <button
                   type="button"
+                  disabled={sendingWaType === 'reminder'}
                   onClick={(e) => handleQuickWA(e, 'reminder')}
-                  className="px-2.5 py-1 rounded-lg bg-[#2e1e0f] hover:bg-amber-900 border border-amber-500/50 text-amber-300 text-[11px] font-bold transition cursor-pointer"
+                  className="px-2.5 py-1 rounded-lg bg-[#2e1e0f] hover:bg-amber-900 border border-amber-500/50 text-amber-300 text-[11px] font-bold transition cursor-pointer inline-flex items-center gap-1"
                 >
-                  Reminder
+                  {sendingWaType === 'reminder' ? 'Sending...' : sentWaType === 'reminder' ? '✓ Sent' : 'Reminder'}
                 </button>
               </div>
 
@@ -683,15 +739,15 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                 </select>
               </div>
 
-              {/* Row 11: DELAY REASON Dropdown (Only visible when delay > 30 mins) */}
-              {timeInfo.delayMinutes > 30 && (
+              {/* Row 11: DELAY REASON Dropdown (Only visible when delay > 30 mins or late_reason already exists) */}
+              {(timeInfo.delayMinutes > 30 || Boolean(order.late_reason)) && (
                 <div
                   onClick={(e) => e.stopPropagation()}
                   className="space-y-1.5 pt-0.5"
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-extrabold uppercase tracking-wider text-rose-400">
-                      DELAY REASON ({timeInfo.delayMinutes}m Delay)
+                      DELAY REASON {timeInfo.delayMinutes > 0 ? `(${timeInfo.delayMinutes}m Delay)` : ''}
                     </span>
                     {order.late_reason && (
                       <span className="text-[10px] font-extrabold text-emerald-400">
@@ -701,7 +757,13 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                   </div>
 
                   <select
-                    value={order.late_reason || ''}
+                    value={
+                      isCustomReasonMode
+                        ? CUSTOM_DELAY_VALUE
+                        : order.late_reason && DELAY_REASONS.includes(order.late_reason)
+                        ? order.late_reason
+                        : ''
+                    }
                     onChange={handleDelayReasonChange}
                     className="w-full bg-[#1f0e22] border border-rose-500/40 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-rose-400 cursor-pointer"
                   >
@@ -713,38 +775,93 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                         {r}
                       </option>
                     ))}
+                    <option value={CUSTOM_DELAY_VALUE} className="bg-slate-900 text-amber-300 font-bold">
+                      Custom Issue (Please Type)
+                    </option>
                   </select>
+
+                  {isCustomReasonMode && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={customReasonInput}
+                        onChange={(e) => setCustomReasonInput(e.target.value)}
+                        onBlur={handleSaveCustomReason}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveCustomReason();
+                          }
+                        }}
+                        placeholder="Custom issue please type..."
+                        className="flex-1 min-w-0 bg-[#140917] border border-rose-500/60 rounded-xl px-3 py-1.5 text-xs font-semibold text-white placeholder-rose-300/50 focus:outline-none focus:border-rose-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveCustomReason}
+                        className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold shrink-0 transition cursor-pointer"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
               {/* Rider Marked Delivered vs Pickup Action / Delivered History Stamp */}
-              {order.status === 'delivered' && Boolean(order.delivery_confirmation_pending) && String(order.delivery_type || '').toLowerCase().trim() !== 'pickup' ? (
+              {order.status === 'delivered' && Boolean(order.delivery_confirmation_pending) ? (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="bg-gradient-to-r from-emerald-950/95 via-[#0f2922] to-amber-950/80 border-2 border-emerald-400/80 rounded-xl p-3 space-y-2 shadow-lg shadow-emerald-950/60 animate-pulse"
+                  className="bg-gradient-to-r from-emerald-950/95 via-[#0f2922] to-amber-950/80 border-2 border-emerald-400/90 rounded-xl p-3 space-y-2.5 shadow-lg shadow-emerald-950/60"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-1.5 text-xs font-black text-emerald-300 uppercase tracking-wide">
-                      <span>🚴 Rider Marked Delivered</span>
+                      <span>🚴 Delivery Completed By: <strong className="text-white underline decoration-emerald-400">{deliveredByDisplay}</strong></span>
                     </div>
-                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[10px] font-extrabold">
-                      Pending Admin/Outlet Confirm
-                    </span>
+                    <AutoConfirmTimer
+                      actualDeliveryTime={order.actual_delivery_time || order.updated_at}
+                      onExpire={() => confirmRiderDelivery && confirmRiderDelivery(order.id, true)}
+                    />
                   </div>
                   <div className="text-[11px] text-slate-200 font-semibold flex items-center justify-between">
-                    <span>Rider: <strong className="text-white">{deliveredByDisplay}</strong></span>
-                    <span className="font-mono text-emerald-300">{timeInfo.actualFormatted}</span>
+                    <span>Delivered at: <strong className="font-mono text-emerald-300">{timeInfo.actualFormatted}</strong></span>
+                    {order.otp && (
+                      <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-900/60 border border-emerald-500/40 text-emerald-200">
+                        OTP Verified: #{order.otp}
+                      </span>
+                    )}
                   </div>
+                  {order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') && (
+                    <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPreviewImageOpen(true);
+                      }}
+                      className="flex items-center gap-2.5 p-2 rounded-lg bg-black/40 border border-emerald-500/40 cursor-pointer hover:border-emerald-400 transition"
+                    >
+                      <img
+                        src={order.delivery_photo_url}
+                        alt="Delivery Proof"
+                        referrerPolicy="no-referrer"
+                        className="w-10 h-10 rounded-lg object-cover border border-emerald-400/60 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <span className="text-[11px] font-extrabold text-emerald-300 block">📸 Proof of Delivery Photo</span>
+                        <span className="text-[10px] text-slate-300 block truncate">Click to view full rider proof image</span>
+                      </div>
+                      <Eye className="w-4 h-4 text-emerald-300 shrink-0" />
+                    </div>
+                  )}
                   <button
                     type="button"
-                    onClick={() => confirmRiderDelivery && confirmRiderDelivery(order.id)}
-                    className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 text-xs font-black uppercase tracking-wider shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer"
+                    onClick={() => confirmRiderDelivery && confirmRiderDelivery(order.id, false)}
+                    className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 text-slate-950 text-xs font-black uppercase tracking-wider shadow-md flex items-center justify-center gap-1.5 transition cursor-pointer"
                   >
                     <Check className="w-4 h-4 stroke-[3]" />
-                    <span>Confirm Delivery (Move to History)</span>
+                    <span>Confirm Delivery (Or Auto-Confirms in 30m)</span>
                   </button>
                 </div>
-              ) : order.status !== 'delivered' && order.status !== 'cancelled' && String(order.delivery_type || '').toLowerCase().trim() === 'pickup' ? (
+              ) : order.status !== 'delivered' && order.status !== 'cancelled' && isPickupOrder ? (
                 <div
                   onClick={(e) => e.stopPropagation()}
                   className="pt-1"
@@ -755,13 +872,13 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                     className="w-full py-2 px-3 rounded-xl bg-emerald-950/90 hover:bg-emerald-800 border border-emerald-500/60 text-emerald-300 hover:text-white text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition cursor-pointer"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>🛍️ Mark Pickup Delivered (Move to History)</span>
+                    <span>🛍️ Mark Pickup (Move to History)</span>
                   </button>
                 </div>
               ) : order.status === 'delivered' ? (
                 <div className="bg-emerald-950/40 border border-emerald-500/40 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
                   <span className="font-bold text-emerald-300 truncate">
-                    ✓ Delivered ({deliveredByDisplay})
+                    ✓ {isPickupOrder ? 'Pickup' : 'Delivered'} ({deliveredByDisplay})
                   </span>
                   <span className="font-mono font-bold text-emerald-200 shrink-0">
                     {order.delivery_date || order.order_date} • {timeInfo.actualFormatted}
@@ -849,6 +966,7 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
       (a.outlet || '') === (b.outlet || '') &&
       (a.delivery_date || '') === (b.delivery_date || '') &&
       (a.delivery_time_expected || '') === (b.delivery_time_expected || '') &&
+      (a.delivery_type || '') === (b.delivery_type || '') &&
       (a.delivered_by || '') === (b.delivered_by || ''))
   );
 });

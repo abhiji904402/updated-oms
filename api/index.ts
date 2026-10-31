@@ -180,6 +180,21 @@ function persistToDisk() {
 
 loadFromDisk();
 
+// Helper to sanitize documents before writing to Firestore (prevents >1MB doc or >10MB batch INVALID_ARGUMENT errors)
+function sanitizeForFirestoreBatch(rawDoc: any): Record<string, any> {
+  if (!rawDoc || typeof rawDoc !== 'object') return {};
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(rawDoc)) {
+    if (v === undefined || k === '__v' || k === '_id') continue;
+    if (typeof v === 'string' && v.length > 200000) {
+      // Omit oversized base64 strings from Firestore batch (preserved in RAM, Disk, RTDB, and MongoDB)
+      continue;
+    }
+    clean[k] = v;
+  }
+  return clean;
+}
+
 // Double confirmation background sync worker
 async function processBackgroundSyncQueue() {
   if (isProcessingQueue || backgroundSyncQueue.length === 0) return;
@@ -192,8 +207,34 @@ async function processBackgroundSyncQueue() {
       firestoreModule = await import('firebase/firestore');
     }
 
+    // Deduplicate pending tasks by collection:id (keep latest)
+    if (backgroundSyncQueue.length > 1) {
+      const deduped = new Map<string, SyncTask>();
+      for (const t of backgroundSyncQueue) {
+        deduped.set(`${t.collection}:${t.id}`, t);
+      }
+      backgroundSyncQueue.length = 0;
+      backgroundSyncQueue.push(...deduped.values());
+    }
+
+    const MAX_BATCH_DOCS = 25;
+    const MAX_BATCH_BYTES = 1800000; // 1.8 MB safe cap (well below Firestore 10 MiB limit)
+
     while (backgroundSyncQueue.length > 0) {
-      const chunk = backgroundSyncQueue.splice(0, 400);
+      const chunk: SyncTask[] = [];
+      let currentBatchBytes = 0;
+
+      while (backgroundSyncQueue.length > 0 && chunk.length < MAX_BATCH_DOCS) {
+        const nextTask = backgroundSyncQueue[0];
+        const cleanData = nextTask.data ? sanitizeForFirestoreBatch(nextTask.data?.data || nextTask.data) : {};
+        const estimatedBytes = JSON.stringify(cleanData).length + 256;
+        if (chunk.length > 0 && currentBatchBytes + estimatedBytes > MAX_BATCH_BYTES) {
+          break;
+        }
+        backgroundSyncQueue.shift();
+        chunk.push({ ...nextTask, data: nextTask.data });
+        currentBatchBytes += estimatedBytes;
+      }
 
       const batch = (isFirestoreConnected && firestoreDb && firestoreModule) ? firestoreModule.writeBatch(firestoreDb) : null;
       let hasFirestoreOps = false;
@@ -226,12 +267,15 @@ async function processBackgroundSyncQueue() {
           }
         }
 
-        // Prepare Firestore batch
+        // Prepare Firestore batch with size-safe sanitized payload
         if (batch && firestoreDb && firestoreModule) {
           const docRef = firestoreModule.doc(firestoreDb, task.collection, String(task.id));
           if (task.action === 'set' || task.action === 'update') {
-            batch.set(docRef, task.data?.data || task.data, { merge: true });
-            hasFirestoreOps = true;
+            const safeDoc = sanitizeForFirestoreBatch(task.data?.data || task.data);
+            if (Object.keys(safeDoc).length > 0) {
+              batch.set(docRef, safeDoc, { merge: true });
+              hasFirestoreOps = true;
+            }
           } else if (task.action === 'delete') {
             batch.delete(docRef);
             hasFirestoreOps = true;
@@ -243,15 +287,12 @@ async function processBackgroundSyncQueue() {
         try {
           await batch.commit();
         } catch (err: any) {
-          if (err.message && err.message.includes('RESOURCE_EXHAUSTED')) {
-            console.warn('Firestore quota exceeded. Pausing Firestore sync for 10 minutes.');
-            // Stop syncing to Firestore temporarily to stop the SDK from spamming logs
+          const msg = String(err?.message || err || '');
+          if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('INVALID_ARGUMENT') || msg.includes('exceeds the limit')) {
             isFirestoreConnected = false;
             setTimeout(() => {
               isFirestoreConnected = true;
             }, 10 * 60 * 1000);
-          } else {
-             console.warn('Firestore batch commit error:', err.message);
           }
         }
       }
@@ -356,10 +397,12 @@ async function tryConnectMongo() {
       const c = cache[collName];
       if (c) {
         const docs = await Model.find({}).lean();
+        const existingMongoKeys = new Set<string>();
         if (docs.length > 0) {
           docs.forEach((d: any) => {
             const key = collName === 'system_settings' ? (d._id || d.id) : (d.id || d._id);
             if (key) {
+              existingMongoKeys.add(String(key));
               const clean = { ...d };
               delete clean.__v;
               if (collName !== 'system_settings') delete clean._id;
@@ -374,16 +417,18 @@ async function tryConnectMongo() {
           c.version += 1;
         }
 
-        // Back-sync any local records to Mongo if Mongo was missing them
+        // Only back-sync local records that were actually missing in MongoDB
         for (const [k, localDoc] of c.map.entries()) {
-          backgroundSyncQueue.push({
-            collection: collName,
-            action: 'set',
-            id: k,
-            data: localDoc,
-            timestamp: Date.now(),
-            retries: 0
-          });
+          if (!existingMongoKeys.has(String(k))) {
+            backgroundSyncQueue.push({
+              collection: collName,
+              action: 'set',
+              id: k,
+              data: localDoc,
+              timestamp: Date.now(),
+              retries: 0
+            });
+          }
         }
         processBackgroundSyncQueue().catch(() => {});
       }
@@ -1009,8 +1054,13 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
   const cfg = getWhatsAppConfig();
   const engine = getEngineState();
   const hasSaved = hasExistingSession();
-  const isTrulyConnected = Boolean((engine.connected || engine.alreadyLinkedOnOtherDevice || hasSaved) && engine.phoneNumber);
+  const isTrulyConnected = Boolean((engine.connected || engine.alreadyLinkedOnOtherDevice) && engine.phoneNumber);
   const pendingQueueCount = cache['whatsapp_pending_queue']?.map.size || 0;
+
+  // If saved session exists on disk but engine is idle/disconnected, auto-start it in background
+  if (hasSaved && !engine.connected && engine.sessionState === 'disconnected') {
+    startWhatsAppEngine(false).catch(() => {});
+  }
 
   // If live socket is connected and has pending messages in outbox, trigger background auto-flush!
   if (engine.connected && !engine.alreadyLinkedOnOtherDevice && pendingQueueCount > 0 && !isFlushingWhatsAppQueue) {
@@ -1433,10 +1483,10 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
 
     // Check if either in-house engine is connected OR an external gateway is configured
     let isInHouseConnected = Boolean(engine.connected && engine.phoneNumber);
-    const isGatewayConfigured = Boolean(cfg.connected && cfg.gatewayType && cfg.gatewayType !== 'none');
+    const isGatewayConfigured = Boolean(cfg.connected && cfg.gatewayType && cfg.gatewayType !== 'none' && cfg.gatewayType !== 'in_house_qr');
 
-    // If strictAuto is requested and not currently marked connected, try restoring & reconnecting first
-    if (strictAuto && !isInHouseConnected && !isGatewayConfigured) {
+    // Always try restoring & reconnecting saved session before falling back to Outbox
+    if (!isInHouseConnected && !isGatewayConfigured) {
       try {
         let hasSaved = hasExistingSession();
         if (!hasSaved) {
@@ -1444,6 +1494,12 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
         }
         if (hasSaved) {
           await startWhatsAppEngine(false);
+          const deadline = Date.now() + 4500;
+          while (Date.now() < deadline) {
+            engine = getEngineState();
+            if (engine.connected && engine.phoneNumber) break;
+            await new Promise((r) => setTimeout(r, 250));
+          }
           engine = getEngineState();
           isInHouseConnected = Boolean(engine.connected && engine.phoneNumber);
         }

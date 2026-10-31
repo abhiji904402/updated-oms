@@ -84,7 +84,7 @@ interface OMSContextType {
   pushAllOrdersToCloud: () => Promise<{ success: boolean; count: number; message?: string }>;
   updateOrderStatus: (id: string, status: OrderStatus, deliveryPartner?: string) => void;
   markDelivered: (id: string, photoUrl?: string, otpInput?: string, deliveringRiderName?: string) => { success: boolean; message: string };
-  confirmRiderDelivery: (id: string) => void;
+  confirmRiderDelivery: (id: string, isAutoConfirm?: boolean) => void;
 
   // Delivery Partners
   partners: DeliveryPartner[];
@@ -160,7 +160,7 @@ export interface OMSCardContextType {
   partners: DeliveryPartner[];
   selectedOrderIds: string[];
   toggleOrderSelection: (id: string) => void;
-  confirmRiderDelivery: (id: string) => void;
+  confirmRiderDelivery: (id: string, isAutoConfirm?: boolean) => void;
   session: UserSession;
   showNotification: (msg: string) => void;
 }
@@ -797,23 +797,33 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { success: false, isLinked, error: 'template_missing' };
       }
 
+      const totalVal = Number(order.total_amount) || 0;
+      const pType = String(order.payment_type || 'due').toLowerCase().trim();
+      const isPaidFull = pType === 'full' || pType === 'full_paid' || pType === 'paid' || pType === 'cash' || pType === 'upi' || pType === 'online';
+      const advanceVal = isPaidFull ? totalVal : (pType === 'due' ? 0 : (Number(order.advance_amount) || 0));
+      const remainingVal = isPaidFull ? 0 : (pType === 'due' ? totalVal : Math.max(0, totalVal - advanceVal));
+
+      const riderName = (order.delivery_partner && order.delivery_partner !== 'Unassigned'
+        ? order.delivery_partner
+        : (order.delivered_by || 'Broomies Express')).replace(/^Rider:\s*/i, '').trim();
+
       const itemDetails = `${order.item_type || 'Bakery Item'}${order.quantity ? ` (${order.quantity})` : ''}`;
       const rendered = rawTemplate
         .replace(/{order_number}/g, String(order.order_number))
-        .replace(/{customer_name}/g, order.customer_name || 'Customer')
+        .replace(/{customer_name}/g, order.customer_name || `Customer #${order.order_number}`)
         .replace(/{mobile_number}/g, order.mobile_number || '')
         .replace(/{items}/g, itemDetails)
         .replace(/{item_type}/g, order.item_type || 'Bakery Item')
         .replace(/{quantity}/g, String(order.quantity || 1))
         .replace(/{name_on_cake}/g, order.name_on_cake || '.')
         .replace(/{outlet}/g, order.outlet || 'Sector 31')
-        .replace(/{total_amount}/g, String(order.total_amount ?? 0))
-        .replace(/{advance_amount}/g, String(order.advance_amount ?? 0))
-        .replace(/{remaining_balance}/g, String(order.remaining_balance ?? 0))
-        .replace(/{delivery_date}/g, order.delivery_date || 'Today')
-        .replace(/{delivery_time}/g, order.delivery_time_expected || '06:00 PM')
-        .replace(/{rider_name}/g, order.delivery_partner || 'Broomies Express')
-        .replace(/{delivery_partner}/g, order.delivery_partner || 'Broomies Express')
+        .replace(/{total_amount}/g, String(totalVal))
+        .replace(/{advance_amount}/g, String(advanceVal))
+        .replace(/{remaining_balance}/g, String(remainingVal))
+        .replace(/{delivery_date}/g, order.delivery_date || order.order_date || 'Today')
+        .replace(/{delivery_time}/g, formatTo12Hour(order.delivery_time_expected || order.order_time) || '06:00 PM')
+        .replace(/{rider_name}/g, riderName || 'Broomies Express')
+        .replace(/{delivery_partner}/g, riderName || 'Broomies Express')
         .replace(/{otp}/g, order.otp || '1234')
         .replace(/{address}/g, order.address || order.delivery_address || 'In-Store Pickup');
 
@@ -836,7 +846,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         showNotification(`📦 WhatsApp unlinked: Order #${order.order_number} ${type} message saved to Outbox! Auto-dispatches the instant WhatsApp is re-linked.`);
         return { success: true, isLinked: false, queued: true };
       } else if (sendRes.ok && sendData.success) {
-        const cleanPhone = order.mobile_number.replace(/[^0-9]/g, '').slice(-10);
+        const cleanPhone = (order.mobile_number || '').replace(/[^0-9]/g, '').slice(-10);
         showNotification(`⚡ Auto-sent WhatsApp ${type} message to +91${cleanPhone} (Order #${order.order_number})!`);
         return { success: true, isLinked: true };
       } else {
@@ -2097,8 +2107,6 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const finalPhoto = photoUrl && photoUrl.trim().length > 0 ? photoUrl : (targetOrder.delivery_photo_url || '');
     const finalOtp = (otpInput && otpInput.trim().length > 0) ? otpInput.trim() : (targetOrder.otp || '1234');
 
-    const isPickup = String(targetOrder.delivery_type || '').toLowerCase().trim() === 'pickup';
-    
     // Resolve rider name with high precision
     let riderName = (deliveringRiderName || '').replace(/^Rider:\s*/i, '').trim();
     if (!riderName) {
@@ -2106,22 +2114,20 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         riderName = (session.name || '').replace(/^Rider:\s*/i, '').trim();
       }
     }
-    if (!riderName) {
-      riderName = (targetOrder.delivery_partner || '').replace(/^Rider:\s*/i, '').trim();
+    if (!riderName && targetOrder.delivery_partner && targetOrder.delivery_partner.toLowerCase() !== 'unassigned') {
+      riderName = targetOrder.delivery_partner.replace(/^Rider:\s*/i, '').trim();
     }
     if (!riderName && targetOrder.delivered_by && !targetOrder.delivered_by.toLowerCase().includes('admin') && targetOrder.delivered_by.toLowerCase() !== 'unassigned') {
       riderName = targetOrder.delivered_by.replace(/^Rider:\s*/i, '').trim();
     }
-    if (!riderName && !isPickup) {
-      const partner = partnersRef.current.find(p => p.id === session.deliveryPartnerId);
+    if (!riderName) {
+      const partner = partnersRef.current.find(p => p.id === session.deliveryPartnerId) || partnersRef.current[0];
       if (partner?.name) {
         riderName = partner.name;
       }
     }
 
-    const deliveredBy = isPickup
-      ? (targetOrder.delivered_by || `${targetOrder.outlet || 'Store'} Pickup`)
-      : (riderName || targetOrder.delivery_partner || `${targetOrder.outlet || 'Store'} Staff`);
+    const deliveredBy = riderName || targetOrder.delivery_partner || 'Broomies Rider';
 
     const updatedDeliveryPartner = (!targetOrder.delivery_partner || targetOrder.delivery_partner.toLowerCase() === 'unassigned') && riderName && !riderName.toLowerCase().includes('staff')
       ? riderName
@@ -2137,7 +2143,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       actual_delivery_time: now,
       delivered_by: deliveredBy,
       rider_delivered: true,
-      delivery_confirmation_pending: !isPickup,
+      delivery_confirmation_pending: true,
       updated_at: now
     };
 
@@ -2161,13 +2167,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     pushToSheet(updatedOrder, 'update');
-
-    // Only send Delivered WhatsApp immediately if Pickup; for Rider Delivery wait until Admin/Outlet confirms!
-    if (isPickup) {
-      triggerWhatsAppBackgroundMessage(updatedOrder, 'delivered');
-    } else {
-      playRiderDeliveredChime();
-    }
+    playRiderDeliveredChime();
 
     // Update delivery partner total deliveries count
     const effectiveRiderName = updatedDeliveryPartner || riderName;
@@ -2184,15 +2184,15 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     }
 
-    showNotification(`🚀 Order #${targetOrder.order_number} marked delivered! (${deliveredBy})`);
+    showNotification(`🚀 Order #${targetOrder.order_number} marked delivered by ${deliveredBy}! (30m confirmation countdown started)`);
     return { success: true, message: 'Order marked delivered!' };
-  }, [session.name, session.role, session.deliveryPartnerId, showNotification, pushToSheet, handleFirestoreWriteError, triggerWhatsAppBackgroundMessage]);
+  }, [session.name, session.role, session.deliveryPartnerId, showNotification, pushToSheet, handleFirestoreWriteError]);
 
   const confirmRiderDelivery = useCallback((id: string, isAutoConfirm: boolean = false) => {
     const targetOrder = ordersRef.current.find((o) => o.id === id);
     if (!targetOrder) return;
-    const isPickup = String(targetOrder?.delivery_type || '').toLowerCase().trim() === 'pickup';
-    
+    if (!targetOrder.delivery_confirmation_pending) return;
+
     let riderName = (targetOrder.delivered_by || '').replace(/^Rider:\s*/i, '').trim();
     if (!riderName || riderName.toLowerCase().includes('admin') || riderName.toLowerCase() === 'unassigned') {
       riderName = (targetOrder.delivery_partner || '').replace(/^Rider:\s*/i, '').trim();
@@ -2201,10 +2201,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       riderName = `${targetOrder.outlet || 'Store'} Staff`;
     }
 
-    const deliveredBy = isPickup
-      ? (targetOrder.delivered_by || `${targetOrder.outlet || 'Store'} Store Pickup`)
-      : (riderName || targetOrder.delivery_partner || `${targetOrder.outlet || 'Store'} Staff`);
-
+    const deliveredBy = riderName || targetOrder.delivery_partner || `${targetOrder.outlet || 'Store'} Staff`;
     const deliveryPartner = targetOrder.delivery_partner || (riderName && !riderName.toLowerCase().includes('staff') ? riderName : undefined);
 
     const nowIso = new Date().toISOString();
@@ -2249,9 +2246,35 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const finalConfirmedOrder = { ...targetOrder, ...confirmedPayload } as Order;
     pushToSheet(finalConfirmedOrder, 'update');
     triggerWhatsAppBackgroundMessage(finalConfirmedOrder, 'delivered');
-    
-    showNotification(`✅ Order #${targetOrder.order_number} delivery confirmed & moved to Delivered History!`);
+
+    if (isAutoConfirm) {
+      showNotification(`⏰ 30m Timer Expired: Order #${targetOrder.order_number} auto-confirmed & moved to Delivered History!`);
+    } else {
+      showNotification(`✅ Order #${targetOrder.order_number} delivery confirmed & moved to Delivered History!`);
+    }
   }, [session.role, showNotification, handleFirestoreWriteError, pushToSheet, triggerWhatsAppBackgroundMessage]);
+
+  // Global 30-Minute Auto-Confirm Watcher: if Admin or Outlet does not click Confirm within 30 minutes,
+  // automatically confirm the delivery and move it from Today Orders to Delivered History.
+  useEffect(() => {
+    const checkAutoConfirm = () => {
+      const now = Date.now();
+      const pendingOrders = ordersRef.current.filter(
+        (o) => o.status === 'delivered' && Boolean(o.delivery_confirmation_pending)
+      );
+      for (const ord of pendingOrders) {
+        const delivTimeStr = ord.actual_delivery_time || ord.updated_at;
+        if (!delivTimeStr) continue;
+        const delivMs = new Date(delivTimeStr).getTime();
+        if (!isNaN(delivMs) && now - delivMs >= 30 * 60 * 1000) {
+          confirmRiderDelivery(ord.id, true);
+        }
+      }
+    };
+
+    const timer = setInterval(checkAutoConfirm, 5000);
+    return () => clearInterval(timer);
+  }, [confirmRiderDelivery]);
 
 
   const updatePartnerLocation = useCallback((partnerId: string, location: Omit<DeliveryPartnerLocation, 'updated_at'>) => {

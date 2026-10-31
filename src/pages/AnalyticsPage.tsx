@@ -880,7 +880,7 @@ export const AnalyticsPage = React.memo(() => {
                       <td className="py-3 px-3">
                         {ord.status === 'delivered' ? (
                           <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950/90 text-emerald-300 border border-emerald-800/80">
-                            Delivered
+                            {String(ord.delivery_type || '').toLowerCase().trim() === 'pickup' ? 'Pickup' : 'Delivered'}
                           </span>
                         ) : ord.status === 'cancelled' ? (
                           <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-950/90 text-rose-300 border border-rose-800/80">
@@ -909,6 +909,11 @@ export const AnalyticsPage = React.memo(() => {
                         <span className={timeInfo.delayMinutes > 0 ? 'text-rose-400 font-bold' : 'text-emerald-400'}>
                           {timeInfo.delayText}
                         </span>
+                        {ord.late_reason && (
+                          <div className="text-[10px] text-rose-300 font-sans font-semibold mt-0.5 max-w-[160px] truncate" title={ord.late_reason}>
+                            {ord.late_reason}
+                          </div>
+                        )}
                       </td>
                       {/* DELIVERY PARTNER */}
                       <td className="py-3 px-3 text-slate-200 font-medium">

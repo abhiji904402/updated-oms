@@ -4,6 +4,7 @@ import { Order, OutletName, DeliveryType, PaymentType, OrderStatus } from '../ty
 import { ITEM_PRESETS } from '../data/mockData';
 import { compressImage } from '../lib/imageCompressor';
 import { formatTo12Hour, convertTo24Hour } from '../lib/timeUtils';
+import { DELAY_REASONS, CUSTOM_DELAY_VALUE } from './OrderCard';
 
 
 
@@ -67,6 +68,7 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({ order, isOpen, o
   const [deliveryAddress, setDeliveryAddress] = useState<string>('');
   const [remarks, setRemarks] = useState<string>('');
   const [lateReason, setLateReason] = useState<string>('');
+  const [isCustomLateReason, setIsCustomLateReason] = useState<boolean>(false);
   const [status, setStatus] = useState<OrderStatus>('pending');
   const [deliveryPartner, setDeliveryPartner] = useState<string>('');
   const [itemImageUrl, setItemImageUrl] = useState<string | null>(null);
@@ -176,7 +178,9 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({ order, isOpen, o
       setFinalBillNumber(order.final_bill_number || (order as any).final_bill_no || (order as any).final_bill || (order as any).bill_number || (order as any).bill_no || (order as any).bill || '');
       setDeliveryAddress(order.address || '');
       setRemarks(order.remarks || '');
-      setLateReason(order.late_reason || '');
+      const initialReason = order.late_reason || '';
+      setLateReason(initialReason);
+      setIsCustomLateReason(Boolean(initialReason && !DELAY_REASONS.includes(initialReason)));
       setStatus(order.status || 'pending');
       setDeliveryPartner(order.delivery_partner || '');
       setItemImageUrl(order.item_image_url || null);
@@ -383,6 +387,7 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({ order, isOpen, o
         due_amount: calculatedRemaining,
         advance_bill_number: advanceBillNumber.trim(),
         final_bill_number: finalBillNumber.trim(),
+        late_reason: lateReason.trim(),
         ...(status === 'delivered'
           ? {
               delivered_by: delBy,
@@ -580,7 +585,9 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({ order, isOpen, o
                 <option value="pending" className="text-rose-400">PENDING</option>
                 <option value="processing" className="text-amber-400">PROCESSING (IN KITCHEN)</option>
                 <option value="out_for_delivery" className="text-blue-400">OUT FOR DELIVERY</option>
-                <option value="delivered" className="text-emerald-400">DELIVERED</option>
+                <option value="delivered" className="text-emerald-400">
+                  {deliveryType === 'pickup' ? 'PICKUP' : 'DELIVERED'}
+                </option>
                 <option value="on_hold" className="text-purple-400">ON HOLD</option>
                 <option value="cancelled" className="text-slate-400">CANCELLED</option>
                 <option value="missed" className="text-orange-400">MISSED</option>
@@ -603,7 +610,9 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({ order, isOpen, o
                 <option value="pending">Pending (लंबित)</option>
                 <option value="processing">Processing (तैयार)</option>
                 <option value="out_for_delivery">Out for Delivery (निकला)</option>
-                <option value="delivered">Delivered (डिलीवर हुआ)</option>
+                <option value="delivered">
+                  {deliveryType === 'pickup' ? 'Pickup (पिकअप हुआ)' : 'Delivered (डिलीवर हुआ)'}
+                </option>
                 <option value="on_hold">On Hold (होल पर)</option>
                 <option value="cancelled">Cancelled (रद्द)</option>
                 <option value="missed">Missed (मिस हुआ)</option>
@@ -1138,6 +1147,55 @@ export const EditOrderModal: React.FC<EditOrderModalProps> = ({ order, isOpen, o
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Late Delivery Reason Selector */}
+          <div className="p-3.5 rounded-xl bg-[#1a0d1f] border border-rose-500/40 space-y-2">
+            <label className="block text-xs font-extrabold text-rose-300 uppercase tracking-wider">
+              Late Delivery Reason (यदि डिलीवरी में देरी हुई है)
+            </label>
+            <select
+              value={
+                isCustomLateReason
+                  ? CUSTOM_DELAY_VALUE
+                  : lateReason && DELAY_REASONS.includes(lateReason)
+                  ? lateReason
+                  : ''
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === CUSTOM_DELAY_VALUE) {
+                  setIsCustomLateReason(true);
+                  if (DELAY_REASONS.includes(lateReason)) {
+                    setLateReason('');
+                  }
+                } else {
+                  setIsCustomLateReason(false);
+                  setLateReason(val);
+                }
+              }}
+              className="w-full bg-[#120918] border border-rose-500/40 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:outline-none focus:border-rose-400 cursor-pointer"
+            >
+              <option value="">-- No Delay / Select Reason --</option>
+              {DELAY_REASONS.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+              <option value={CUSTOM_DELAY_VALUE} className="text-amber-300 font-bold">
+                Custom Issue (Please Type)
+              </option>
+            </select>
+
+            {isCustomLateReason && (
+              <input
+                type="text"
+                value={lateReason}
+                onChange={(e) => setLateReason(e.target.value)}
+                placeholder="Custom issue please type..."
+                className="w-full bg-[#0e0713] border border-rose-500/60 rounded-xl px-3.5 py-2 text-xs font-semibold text-white placeholder-rose-300/50 focus:outline-none focus:border-rose-400"
+              />
+            )}
           </div>
 
           {/* Remarks & Image Upload & OTP */}

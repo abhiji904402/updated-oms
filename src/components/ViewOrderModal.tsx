@@ -198,7 +198,9 @@ The Broomies Team`;
                     <option value="pending" className="bg-slate-900 text-rose-300">Pending</option>
                     <option value="processing" className="bg-slate-900 text-amber-300">Processing</option>
                     <option value="out_for_delivery" className="bg-slate-900 text-blue-300">Out for Delivery</option>
-                    <option value="delivered" className="bg-slate-900 text-emerald-300">Delivered</option>
+                    <option value="delivered" className="bg-slate-900 text-emerald-300">
+                      {String(order.delivery_type || '').toLowerCase().trim() === 'pickup' ? 'Pickup' : 'Delivered'}
+                    </option>
                     <option value="on_hold" className="bg-slate-900 text-purple-300">On Hold</option>
                     <option value="cancelled" className="bg-slate-900 text-slate-400">Cancelled</option>
                     <option value="missed" className="bg-slate-900 text-red-400">Missed</option>
@@ -226,7 +228,11 @@ The Broomies Team`;
                   )}
                 </div>
                 <div className="text-[10px] opacity-80">
-                  {timeInfo.delayMinutes > 0 ? `${timeInfo.delayMinutes} mins delay` : 'Delivered on schedule'}
+                  {order.late_reason
+                    ? `Reason: ${order.late_reason}`
+                    : timeInfo.delayMinutes > 0
+                    ? `${timeInfo.delayMinutes} mins delay`
+                    : 'Delivered on schedule'}
                 </div>
               </div>
             </div>

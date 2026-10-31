@@ -32,13 +32,13 @@ import {
   exportOrdersToCSV
 } from '../lib/timeUtils';
 import { matchesOutlet } from '../lib/outletUtils';
-import { isPaymentPending } from '../lib/orderLogic';
-import { renderWhatsAppTemplate } from '../components/WhatsAppPopup';
+import { isPaymentPending, isOrderMissed, normalizeDateToYMD } from '../lib/orderLogic';
+import { renderWhatsAppTemplate, WhatsAppTemplateType } from '../components/WhatsAppPopup';
 
 interface AdminDashboardProps {
   onViewOrder?: (order: Order) => void;
   onEditOrder?: (order: Order) => void;
-  onWhatsAppOrder?: (order: Order) => void;
+  onWhatsAppOrder?: (order: Order, initialType?: WhatsAppTemplateType) => void;
   onOpenAddModal: () => void;
   onOpenThermalModal?: () => void;
   onOpenDeliveryModal?: (order: Order) => void;
@@ -91,8 +91,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!isOutletUser && selectedOutletFilter && selectedOutletFilter !== 'ALL' && !matchesOutlet(o.outlet, selectedOutletFilter)) {
         return false;
       }
-      if (selectedStatusFilter && selectedStatusFilter !== 'ALL' && o.status !== selectedStatusFilter) {
-        return false;
+      if (selectedStatusFilter && selectedStatusFilter !== 'ALL') {
+        if (selectedStatusFilter === 'missed') {
+          if (!isOrderMissed(o, todayStr)) return false;
+        } else if (o.status !== selectedStatusFilter) {
+          return false;
+        }
       }
       if (dateRangeFilter?.start && (o.delivery_date || o.order_date || '') < dateRangeFilter.start) {
         return false;
@@ -102,7 +106,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       return true;
     });
-  }, [orders, isOutletUser, assignedOutlet, selectedOutletFilter, selectedStatusFilter, dateRangeFilter]);
+  }, [orders, isOutletUser, assignedOutlet, selectedOutletFilter, selectedStatusFilter, dateRangeFilter, todayStr]);
 
   // Single-pass O(N) computation of all tab counts & pending payment rupee sum
   const tabCounts = useMemo(() => {
@@ -120,12 +124,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const o = baseOrders[i];
       const finalDeliv = isOrderFinalDelivered(o);
       const isCanc = o.status === 'cancelled';
-      const delivDate = o.delivery_date || '';
+      const delivDate = normalizeDateToYMD(o.delivery_date || o.order_date || '');
+      const isUnconfirmedRiderDeliv = o.status === 'delivered' && Boolean(o.delivery_confirmation_pending);
 
       if (finalDeliv) {
         delivered++;
       } else if (!isCanc) {
-        if (delivDate === todayStr || (!delivDate && o.order_date === todayStr)) {
+        if (delivDate === todayStr || isUnconfirmedRiderDeliv) {
           today++;
         } else if (delivDate === tomorrowStr) {
           tomorrow++;
@@ -144,8 +149,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
 
       if (isCanc) cancelled++;
-      else if (o.status === 'missed') missed++;
-      else if (o.status === 'on_hold') onHold++;
+      if (isOrderMissed(o, todayStr)) missed++;
+      if (!isCanc && o.status === 'on_hold') onHold++;
     }
 
     return {
@@ -164,13 +169,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const filteredOrders = useMemo(() => {
     const filtered = baseOrders.filter((o) => {
       // Quick Tab Filter
+      const delivDate = normalizeDateToYMD(o.delivery_date || o.order_date || '');
+      const isUnconfirmedRiderDeliv = o.status === 'delivered' && Boolean(o.delivery_confirmation_pending);
       if (quickTab === 'today') {
-        const isToday = o.delivery_date === todayStr || (!o.delivery_date && o.order_date === todayStr);
+        const isToday = delivDate === todayStr || isUnconfirmedRiderDeliv;
         if (!isToday || isOrderFinalDelivered(o) || o.status === 'cancelled') return false;
       } else if (quickTab === 'tomorrow') {
-        if (o.delivery_date !== tomorrowStr || isOrderFinalDelivered(o) || o.status === 'cancelled') return false;
+        if (delivDate !== tomorrowStr || isOrderFinalDelivered(o) || o.status === 'cancelled') return false;
       } else if (quickTab === 'future') {
-        if ((o.delivery_date || '') <= tomorrowStr || isOrderFinalDelivered(o) || o.status === 'cancelled') return false;
+        if (delivDate <= tomorrowStr || isOrderFinalDelivered(o) || o.status === 'cancelled') return false;
       } else if (quickTab === 'delivered') {
         if (!isOrderFinalDelivered(o)) return false;
       } else if (quickTab === 'pending_payment') {
@@ -178,7 +185,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       } else if (quickTab === 'cancelled') {
         if (o.status !== 'cancelled') return false;
       } else if (quickTab === 'missed') {
-        if (o.status !== 'missed') return false;
+        if (!isOrderMissed(o, todayStr)) return false;
       } else if (quickTab === 'on_hold') {
         if (o.status !== 'on_hold') return false;
       }
@@ -212,8 +219,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return baseOrders.filter(
       (o) =>
         o.status === 'delivered' &&
-        Boolean(o.delivery_confirmation_pending) &&
-        String(o.delivery_type || '').toLowerCase().trim() !== 'pickup'
+        Boolean(o.delivery_confirmation_pending)
     );
   }, [baseOrders]);
 
@@ -516,7 +522,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {quickTab === 'pending_payment' && filteredOrders.length > 0 && (
-        <div className="bg-gradient-to-r from-amber-950/60 via-[#151226] to-emerald-950/50 border border-amber-500/40 rounded-2xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-gradient-to-r from-amber-950/60 via-[#151226] to-emerald-950/50 border border-amber-500/40 rounded-2xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <div className="text-xs font-black uppercase tracking-wider text-amber-300 flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-amber-400" />
@@ -525,22 +531,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-300 mt-0.5">
-              Dispatch customized WhatsApp Payment Reminders to all pending balance customers in 1 click.
+              Export all pending payment balances to Excel / CSV or dispatch 1-click WhatsApp reminders.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleSendBulkPaymentReminders}
-            disabled={isSendingBulkReminder}
-            className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black uppercase tracking-wider shadow-lg flex items-center gap-1.5 shrink-0 disabled:opacity-40 cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            <span>
-              {isSendingBulkReminder
-                ? 'Sending Reminders...'
-                : `1-Click Bulk WhatsApp Reminder (${Math.min(25, filteredOrders.length)})`}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => exportOrdersToCSV(filteredOrders, 'Broomies_Pending_Payments')}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black uppercase tracking-wider shadow-lg flex items-center gap-1.5 shrink-0 cursor-pointer border border-emerald-400/30"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export Pending Payment Excel / CSV ({filteredOrders.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSendBulkPaymentReminders}
+              disabled={isSendingBulkReminder}
+              className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black uppercase tracking-wider shadow-lg flex items-center gap-1.5 shrink-0 disabled:opacity-40 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>
+                {isSendingBulkReminder
+                  ? 'Sending Reminders...'
+                  : `1-Click Bulk WhatsApp Reminder (${Math.min(25, filteredOrders.length)})`}
+              </span>
+            </button>
+          </div>
         </div>
       )}
 

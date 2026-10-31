@@ -27,15 +27,13 @@ export function registerOnConnectedListener(cb: ConnectionCallback) {
 }
 
 let socketInstance: any = null;
-let isStarting = false;
+let startingPromise: Promise<WAEngineState> | null = null;
 let shouldReconnect = true;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let conflictRetryCount = 0;
 
 const sessionDir = path.join(process.cwd(), '.data', 'wa_session');
 const backupCredsPath = path.join(process.cwd(), '.data', 'wa_session_backup.json');
-const repoSessionDir = path.join(process.cwd(), 'my_github_repo', '.data', 'wa_session');
-const repoBackupCredsPath = path.join(process.cwd(), 'my_github_repo', '.data', 'wa_session_backup.json');
 const CLOUD_SESSION_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_cloud_session.json';
 
 let cloudBackupTimer: NodeJS.Timeout | null = null;
@@ -52,14 +50,12 @@ const state: WAEngineState = {
   cloudSynced: false
 };
 
-// Extract saved phone & name from creds.json if available
+// Extract saved phone & name from creds.json if available (ONLY from active .data directory, never old git repo)
 export function extractIdentityFromCreds(): { phoneNumber?: string; userName?: string } {
   try {
     const candidates = [
       path.join(sessionDir, 'creds.json'),
-      backupCredsPath,
-      path.join(repoSessionDir, 'creds.json'),
-      repoBackupCredsPath
+      backupCredsPath
     ];
     for (const file of candidates) {
       if (fs.existsSync(file)) {
@@ -116,7 +112,6 @@ export async function backupSessionToCloud(): Promise<void> {
       body: JSON.stringify(payload)
     });
     state.cloudSynced = true;
-    console.log(`☁️ Synced ${files.length} WhatsApp session files to Firebase Cloud (Persistence Guaranteed).`);
   } catch (err) {
     console.error('Failed backing up WA session to cloud:', err);
   }
@@ -127,7 +122,7 @@ export function scheduleCloudBackup(): void {
   if (cloudBackupTimer) clearTimeout(cloudBackupTimer);
   cloudBackupTimer = setTimeout(() => {
     backupSessionToCloud().catch(() => {});
-  }, 1500);
+  }, 2000);
 }
 
 // Auto-patch whatsapp-rust-bridge exports if present
@@ -189,12 +184,6 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
       }
     }
 
-    if (data.phoneNumber && !state.phoneNumber) {
-      state.phoneNumber = data.phoneNumber;
-    }
-    if (data.userName && !state.userName) {
-      state.userName = data.userName;
-    }
     if (hasCreds) {
       state.cloudSynced = true;
       const id = extractIdentityFromCreds();
@@ -202,7 +191,6 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
       if (id.userName) state.userName = id.userName;
     }
 
-    console.log(`✅ Restored ${data.files.length} WhatsApp session files from Firebase Cloud! Phone: ${state.phoneNumber || 'N/A'}`);
     return hasCreds;
   } catch (err) {
     console.error('Failed restoring WA session from cloud:', err);
@@ -210,7 +198,7 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
   }
 }
 
-// Restore backup creds if missing on disk (checks .data/wa_session_backup.json and my_github_repo/.data/wa_session)
+// Restore backup creds if missing on disk (checks ONLY .data/wa_session_backup.json, never stale repo files)
 export function restoreBackupCreds(): boolean {
   try {
     if (!fs.existsSync(sessionDir)) {
@@ -224,7 +212,6 @@ export function restoreBackupCreds(): boolean {
       return true;
     }
 
-    // 1. Check .data/wa_session_backup.json
     if (fs.existsSync(backupCredsPath)) {
       const raw = fs.readFileSync(backupCredsPath, 'utf-8');
       if (raw && raw.length > 200) {
@@ -232,48 +219,6 @@ export function restoreBackupCreds(): boolean {
         const id = extractIdentityFromCreds();
         if (id.phoneNumber) state.phoneNumber = id.phoneNumber;
         if (id.userName) state.userName = id.userName;
-        console.log('✅ Restored WhatsApp session creds from local disk backup:', state.phoneNumber);
-        return true;
-      }
-    }
-
-    // 2. Check my_github_repo/.data/wa_session/creds.json & pre-keys
-    const repoCreds = path.join(repoSessionDir, 'creds.json');
-    if (fs.existsSync(repoCreds)) {
-      const raw = fs.readFileSync(repoCreds, 'utf-8');
-      if (raw && raw.length > 200) {
-        fs.writeFileSync(credsPath, raw, 'utf-8');
-        fs.writeFileSync(backupCredsPath, raw, 'utf-8');
-        // Copy any pre-keys or device lists from repoSessionDir
-        try {
-          const repoFiles = fs.readdirSync(repoSessionDir);
-          for (const f of repoFiles) {
-            const targetF = path.join(sessionDir, f);
-            if (!fs.existsSync(targetF)) {
-              fs.copyFileSync(path.join(repoSessionDir, f), targetF);
-            }
-          }
-        } catch {}
-        const id = extractIdentityFromCreds();
-        if (id.phoneNumber) state.phoneNumber = id.phoneNumber;
-        if (id.userName) state.userName = id.userName;
-        console.log('✅ Restored WhatsApp session creds from repository session store:', state.phoneNumber);
-        scheduleCloudBackup();
-        return true;
-      }
-    }
-
-    // 3. Check my_github_repo/.data/wa_session_backup.json
-    if (fs.existsSync(repoBackupCredsPath)) {
-      const raw = fs.readFileSync(repoBackupCredsPath, 'utf-8');
-      if (raw && raw.length > 200) {
-        fs.writeFileSync(credsPath, raw, 'utf-8');
-        fs.writeFileSync(backupCredsPath, raw, 'utf-8');
-        const id = extractIdentityFromCreds();
-        if (id.phoneNumber) state.phoneNumber = id.phoneNumber;
-        if (id.userName) state.userName = id.userName;
-        console.log('✅ Restored WhatsApp session creds from repository backup file:', state.phoneNumber);
-        scheduleCloudBackup();
         return true;
       }
     }
@@ -301,20 +246,6 @@ export function backupCreds(): void {
   scheduleCloudBackup();
 }
 
-// Try auto-restore immediately on module load
-if (restoreBackupCreds()) {
-  const id = extractIdentityFromCreds();
-  if (id.phoneNumber) {
-    state.phoneNumber = id.phoneNumber;
-    state.userName = id.userName || 'Broomies Bakery';
-    state.connected = true;
-    state.sessionState = 'connected';
-    state.alreadyLinkedOnOtherDevice = true;
-    state.cloudSynced = true;
-    state.lastConnectedAt = new Date().toISOString();
-  }
-}
-
 // Check if valid credentials exist on disk or backup
 export function hasExistingSession(): boolean {
   try {
@@ -333,7 +264,36 @@ export function hasExistingSession(): boolean {
   }
 }
 
-// Get current live state (merges saved session identity so UI never flickers to logged out)
+function cleanupExistingSocket() {
+  if (socketInstance) {
+    try {
+      socketInstance.ev?.removeAllListeners?.('connection.update');
+      socketInstance.ev?.removeAllListeners?.('creds.update');
+    } catch {}
+    try {
+      socketInstance.end?.(new Error('Cleaning up previous socket'));
+    } catch {}
+    socketInstance = null;
+  }
+}
+
+function wipeDeadCredentials() {
+  try {
+    if (fs.existsSync(sessionDir)) {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    }
+  } catch {}
+  try {
+    if (fs.existsSync(backupCredsPath)) {
+      fs.unlinkSync(backupCredsPath);
+    }
+  } catch {}
+  try {
+    fetch(CLOUD_SESSION_URL, { method: 'DELETE' }).catch(() => {});
+  } catch {}
+}
+
+// Get current live state
 export function getEngineState(): WAEngineState {
   if (!state.phoneNumber && hasExistingSession()) {
     const id = extractIdentityFromCreds();
@@ -345,236 +305,251 @@ export function getEngineState(): WAEngineState {
   return { ...state };
 }
 
-// Initialize Baileys WhatsApp Socket
+// Initialize Baileys WhatsApp Socket with single-instance mutex protection
 export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEngineState> {
-  if (isStarting) {
+  if (!forceNewSession && socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice) {
     return getEngineState();
   }
 
-  if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice && !forceNewSession) {
-    return getEngineState();
+  if (startingPromise && !forceNewSession) {
+    return startingPromise;
   }
 
-  isStarting = true;
-  shouldReconnect = true;
-  state.lastError = null;
-
-  try {
-    if (forceNewSession) {
-      shouldReconnect = false;
-      conflictRetryCount = 0;
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (socketInstance) {
-        try {
-          socketInstance.end(new Error('Starting fresh QR session'));
-        } catch {}
-        socketInstance = null;
-      }
-      try {
-        if (fs.existsSync(sessionDir)) {
-          fs.rmSync(sessionDir, { recursive: true, force: true });
-        }
-      } catch (e) {
-        console.error('Error clearing session dir:', e);
-      }
-      state.connected = false;
-      state.alreadyLinkedOnOtherDevice = false;
-      state.phoneNumber = undefined;
-      state.userName = undefined;
-      state.qrCode = null;
-      state.qrRaw = null;
-      state.pairingCode = null;
-      state.sessionState = 'connecting';
+  const runStart = async (): Promise<WAEngineState> => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
 
-    // Ensure session directory exists
-    if (!fs.existsSync(sessionDir)) {
-      fs.mkdirSync(sessionDir, { recursive: true });
-    }
-
-    // Auto-restore from local backup or Firebase Cloud ONLY IF NOT forceNewSession
-    if (!forceNewSession && !fs.existsSync(path.join(sessionDir, 'creds.json'))) {
-      const restoredLocal = restoreBackupCreds();
-      if (!restoredLocal) {
-        console.log('Checking Firebase Cloud for saved WhatsApp session...');
-        await restoreSessionFromCloud();
-      }
-    }
-
-    if (!forceNewSession) {
-      const id = extractIdentityFromCreds();
-      if (id.phoneNumber) {
-        state.phoneNumber = id.phoneNumber;
-        state.userName = id.userName || 'Broomies Bakery';
-      }
-    }
-
-    const baileys = await import('@whiskeysockets/baileys');
-    const makeWASocket = baileys.default || baileys.makeWASocket;
-    const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = baileys;
-
-    const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
-
-    let version: [number, number, number] = [2, 3000, 1015901307];
-    try {
-      const vPromise = fetchLatestBaileysVersion();
-      const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000));
-      const vData: any = await Promise.race([vPromise, timeoutPromise]);
-      if (vData?.version) version = vData.version as [number, number, number];
-    } catch {
-      console.log('ℹ️ Using stable fallback Baileys WhatsApp version');
-    }
+    // Always clean up any old socket before creating a new one so two sockets never conflict!
+    cleanupExistingSocket();
 
     shouldReconnect = true;
+    state.lastError = null;
 
-    const sock = makeWASocket({
-      version,
-      auth: authState,
-      logger: pino({ level: 'silent' }),
-      printQRInTerminal: false,
-      browser: ['Broomies OMS Cloud', 'Chrome', '122.0.0'],
-      syncFullHistory: false,
-      markOnlineOnConnect: true,
-      generateHighQualityLinkPreview: false,
-      connectTimeoutMs: 60000,
-      keepAliveIntervalMs: 25000
-    });
-
-    socketInstance = sock;
-
-    // Credentials update handler
-    sock.ev.on('creds.update', async () => {
-      try {
-        await saveCreds();
-        const id = extractIdentityFromCreds();
-        if (id.phoneNumber) {
-          state.phoneNumber = id.phoneNumber;
-          state.userName = id.userName || 'Broomies Bakery';
-        }
-        backupCreds();
-      } catch (err) {
-        console.error('Error saving creds:', err);
-      }
-    });
-
-    // Connection update handler
-    sock.ev.on('connection.update', async (update: any) => {
-      const { connection, lastDisconnect, qr } = update;
-
-      // Handle QR Code receipt
-      if (qr) {
-        // Only overwrite connected state with QR if we don't already have an active linked identity or if user requested a new QR
-        state.qrRaw = qr;
-        state.sessionState = 'pairing';
-        state.qrExpiresAt = Date.now() + 60000;
-        try {
-          state.qrCode = await QRCode.toDataURL(qr, {
-            width: 340,
-            margin: 2,
-            color: {
-              dark: '#0f172a',
-              light: '#ffffff'
-            }
-          });
-          console.log('✅ Fresh WhatsApp QR Code generated successfully!');
-        } catch (err: any) {
-          console.error('Error generating QR data URL:', err);
-        }
-      }
-
-      // Handle successful connection
-      if (connection === 'open') {
+    try {
+      if (forceNewSession) {
         conflictRetryCount = 0;
-        state.connected = true;
+        wipeDeadCredentials();
+        state.connected = false;
         state.alreadyLinkedOnOtherDevice = false;
-        state.sessionState = 'connected';
+        state.phoneNumber = undefined;
+        state.userName = undefined;
         state.qrCode = null;
         state.qrRaw = null;
         state.pairingCode = null;
-        state.lastError = null;
-        state.lastConnectedAt = new Date().toISOString();
+        state.sessionState = 'connecting';
+      }
 
-        if (sock.user) {
-          const rawId = sock.user.id || '';
-          const cleanPhone = rawId.split(':')[0].replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
-          state.phoneNumber = cleanPhone ? `+${cleanPhone}` : state.phoneNumber;
-          state.userName = sock.user.name || state.userName || 'Broomies Bakery';
-        }
-        backupCreds();
-        scheduleCloudBackup();
-        console.log('✅ WhatsApp Multi-Device Connected! Phone:', state.phoneNumber);
+      if (!fs.existsSync(sessionDir)) {
+        fs.mkdirSync(sessionDir, { recursive: true });
+      }
 
-        // Notify all registered listeners (e.g. to flush offline outbox queue)
-        for (const cb of connectedListeners) {
-          try {
-            cb(state.phoneNumber);
-          } catch (e) {
-            console.error('Error in onConnected listener:', e);
-          }
+      if (!forceNewSession && !fs.existsSync(path.join(sessionDir, 'creds.json'))) {
+        const restoredLocal = restoreBackupCreds();
+        if (!restoredLocal) {
+          await restoreSessionFromCloud();
         }
       }
 
-      // Handle disconnection
-      if (connection === 'close') {
-        const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
-        const shouldRestart = shouldReconnect;
-
-        console.log(`WhatsApp connection closed. Status Code: ${statusCode}, will restart: ${shouldRestart}`);
-
-        // IMPORTANT: Never auto-delete saved credentials or Cloud Session!
-        // When both Pre-Deploy (AI Studio Preview) and Post-Deploy (Production) run simultaneously,
-        // WhatsApp may emit 440 (Stream Replaced) or 401 on the secondary instance.
-        // Instead of wiping credentials, we preserve the linked session and show "Connected / Active on Cloud & Other Device"!
+      if (!forceNewSession) {
         const id = extractIdentityFromCreds();
         if (id.phoneNumber) {
           state.phoneNumber = id.phoneNumber;
           state.userName = id.userName || 'Broomies Bakery';
-          state.connected = true;
-          state.sessionState = 'connected';
-          state.alreadyLinkedOnOtherDevice = true;
-          state.cloudSynced = true;
-          state.lastError = null;
-        } else {
-          state.connected = false;
-          state.sessionState = shouldRestart ? 'connecting' : 'disconnected';
-        }
-
-        if (shouldRestart) {
-          conflictRetryCount = Math.min(conflictRetryCount + 1, 10);
-          // Use longer backoff (25s-60s) if stream replaced (440) or 401 so pre-deploy and post-deploy don't fight each other
-          const delayMs = (statusCode === 440 || statusCode === 401 || statusCode === DisconnectReason.connectionReplaced)
-            ? 30000 + conflictRetryCount * 5000
-            : 4000;
-          if (reconnectTimer) clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => {
-            startWhatsAppEngine(false);
-          }, delayMs);
         }
       }
-    });
 
-    isStarting = false;
-    return getEngineState();
-  } catch (err: any) {
-    isStarting = false;
-    const id = extractIdentityFromCreds();
-    if (id.phoneNumber) {
-      state.phoneNumber = id.phoneNumber;
-      state.userName = id.userName || 'Broomies Bakery';
-      state.connected = true;
-      state.sessionState = 'connected';
-      state.alreadyLinkedOnOtherDevice = true;
-    } else {
+      const baileys = await import('@whiskeysockets/baileys');
+      const makeWASocket = baileys.default || baileys.makeWASocket;
+      const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = baileys as any;
+
+      const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
+      const silentLogger = pino({ level: 'silent' });
+
+      let version: [number, number, number] = [2, 3000, 1015901307];
+      try {
+        const vPromise = fetchLatestBaileysVersion();
+        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000));
+        const vData: any = await Promise.race([vPromise, timeoutPromise]);
+        if (vData?.version) version = vData.version as [number, number, number];
+      } catch {}
+
+      const authPayload = typeof makeCacheableSignalKeyStore === 'function'
+        ? {
+            creds: authState.creds,
+            keys: makeCacheableSignalKeyStore(authState.keys, silentLogger)
+          }
+        : authState;
+
+      const sock = makeWASocket({
+        version,
+        auth: authPayload,
+        logger: silentLogger,
+        printQRInTerminal: false,
+        browser: ['Broomies OMS', 'Chrome', '122.0.0'],
+        syncFullHistory: false,
+        markOnlineOnConnect: true,
+        generateHighQualityLinkPreview: false,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 20000,
+        retryRequestDelayMs: 500
+      });
+
+      socketInstance = sock;
+
+      // Credentials update handler
+      sock.ev.on('creds.update', async () => {
+        try {
+          await saveCreds();
+          const id = extractIdentityFromCreds();
+          if (id.phoneNumber) {
+            state.phoneNumber = id.phoneNumber;
+            state.userName = id.userName || 'Broomies Bakery';
+          }
+          backupCreds();
+        } catch (err) {
+          console.error('Error saving creds:', err);
+        }
+      });
+
+      // Connection update handler
+      sock.ev.on('connection.update', async (update: any) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+          state.qrRaw = qr;
+          state.connected = false;
+          state.alreadyLinkedOnOtherDevice = false;
+          state.sessionState = 'pairing';
+          state.qrExpiresAt = Date.now() + 60000;
+          try {
+            state.qrCode = await QRCode.toDataURL(qr, {
+              width: 340,
+              margin: 2,
+              color: {
+                dark: '#0f172a',
+                light: '#ffffff'
+              }
+            });
+            console.log('✅ Fresh WhatsApp QR Code generated successfully!');
+          } catch (err: any) {
+            console.error('Error generating QR data URL:', err);
+          }
+        }
+
+        if (connection === 'open') {
+          conflictRetryCount = 0;
+          state.connected = true;
+          state.alreadyLinkedOnOtherDevice = false;
+          state.sessionState = 'connected';
+          state.qrCode = null;
+          state.qrRaw = null;
+          state.pairingCode = null;
+          state.lastError = null;
+          state.lastConnectedAt = new Date().toISOString();
+
+          if (sock.user) {
+            const rawId = sock.user.id || '';
+            const cleanPhone = rawId.split(':')[0].replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
+            state.phoneNumber = cleanPhone ? `+${cleanPhone}` : state.phoneNumber;
+            state.userName = sock.user.name || state.userName || 'Broomies Bakery';
+          }
+          backupCreds();
+          scheduleCloudBackup();
+          console.log('✅ WhatsApp Multi-Device Connected! Phone:', state.phoneNumber);
+
+          for (const cb of connectedListeners) {
+            try {
+              cb(state.phoneNumber);
+            } catch (e) {
+              console.error('Error in onConnected listener:', e);
+            }
+          }
+        }
+
+        if (connection === 'close') {
+          const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+          const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+          const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+          const isReplaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
+
+          console.log(`WhatsApp connection closed. Status Code: ${statusCode}`);
+
+          if (isLoggedOut) {
+            // Session was explicitly logged out from phone or expired (401).
+            // Wipe dead credentials so it doesn't loop on 401, and mark disconnected cleanly.
+            cleanupExistingSocket();
+            wipeDeadCredentials();
+            state.connected = false;
+            state.alreadyLinkedOnOtherDevice = false;
+            state.phoneNumber = undefined;
+            state.userName = undefined;
+            state.sessionState = 'disconnected';
+            state.lastError = 'Session logged out from phone. Please scan QR code once to link.';
+            return;
+          }
+
+          if (isRestartRequired) {
+            // Immediate reconnect required after QR scan / pairing handshake
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              startWhatsAppEngine(false).catch(() => {});
+            }, 400);
+            return;
+          }
+
+          if (isReplaced) {
+            // Another instance (e.g., deployed production URL) took over the stream
+            const id = extractIdentityFromCreds();
+            if (id.phoneNumber) {
+              state.phoneNumber = id.phoneNumber;
+              state.userName = id.userName || 'Broomies Bakery';
+            }
+            state.connected = false;
+            state.alreadyLinkedOnOtherDevice = true;
+            state.sessionState = 'connected';
+            if (shouldReconnect) {
+              conflictRetryCount = Math.min(conflictRetryCount + 1, 10);
+              const delayMs = 20000 + conflictRetryCount * 5000;
+              if (reconnectTimer) clearTimeout(reconnectTimer);
+              reconnectTimer = setTimeout(() => {
+                startWhatsAppEngine(false).catch(() => {});
+              }, delayMs);
+            }
+            return;
+          }
+
+          // Transient network error (408, 428, 500, 503, etc.) -> keep session & reconnect quickly!
+          if (shouldReconnect) {
+            state.sessionState = state.phoneNumber ? 'connected' : 'connecting';
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              startWhatsAppEngine(false).catch(() => {});
+            }, 2500);
+          } else {
+            state.connected = false;
+            state.sessionState = 'disconnected';
+          }
+        }
+      });
+
+      return getEngineState();
+    } catch (err: any) {
       state.connected = false;
       state.sessionState = 'disconnected';
       state.lastError = err.message || String(err);
+      console.error('Notice starting WhatsApp engine:', err);
+      return getEngineState();
     }
-    console.error('Notice starting WhatsApp engine:', err);
-    return getEngineState();
-  }
+  };
+
+  startingPromise = runStart().finally(() => {
+    startingPromise = null;
+  });
+
+  return startingPromise;
 }
 
 // Request 8-Digit Phone Number Pairing Code
@@ -616,29 +591,10 @@ export async function disconnectWhatsAppEngine(): Promise<WAEngineState> {
     try {
       await socketInstance.logout();
     } catch {}
-    try {
-      socketInstance.end(new Error('User disconnected'));
-    } catch {}
-    socketInstance = null;
+    cleanupExistingSocket();
   }
 
-  try {
-    if (fs.existsSync(sessionDir)) {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
-    }
-  } catch (e) {
-    console.error('Error removing session directory:', e);
-  }
-  try {
-    if (fs.existsSync(backupCredsPath)) {
-      fs.unlinkSync(backupCredsPath);
-    }
-  } catch {}
-
-  // Delete cloud session on explicit user unlink
-  try {
-    fetch(CLOUD_SESSION_URL, { method: 'DELETE' }).catch(() => {});
-  } catch {}
+  wipeDeadCredentials();
 
   state.connected = false;
   state.alreadyLinkedOnOtherDevice = false;
@@ -656,7 +612,7 @@ export async function disconnectWhatsAppEngine(): Promise<WAEngineState> {
 
 // Send Real Message via Baileys Multi-Device Socket (with automatic reconnect attempt)
 export async function sendWhatsAppEngineMessage(phone: string, message: string): Promise<{ success: boolean; messageId?: string; error?: string }> {
-  if (!socketInstance || !state.connected || state.alreadyLinkedOnOtherDevice) {
+  if (!socketInstance || !state.connected) {
     try {
       let hasSaved = hasExistingSession();
       if (!hasSaved) {
@@ -668,32 +624,42 @@ export async function sendWhatsAppEngineMessage(phone: string, message: string):
           reconnectTimer = null;
         }
         startWhatsAppEngine(false).catch(() => {});
-        const deadline = Date.now() + 7000;
+        const deadline = Date.now() + 8000;
         while (Date.now() < deadline) {
-          if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice) {
+          if (socketInstance && state.connected) {
             break;
           }
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((r) => setTimeout(r, 250));
         }
       }
     } catch {}
   }
 
-  if (!socketInstance || !state.connected || state.alreadyLinkedOnOtherDevice) {
+  if (!socketInstance || !state.connected) {
     return {
       success: false,
-      error: state.alreadyLinkedOnOtherDevice
-        ? 'Auto-reconnect tried, but live WhatsApp socket is either active on another server instance or logged out on phone. Click "Unlink / Log Out WhatsApp" and scan a fresh QR Code to enable live automatic sending.'
-        : 'Official WhatsApp socket is not connected. Please scan the QR code or use 8-Digit Pairing Code to link your WhatsApp account.'
+      error: 'Official WhatsApp socket is not connected. Please open WhatsApp Automation Hub and scan the QR Code or use 8-Digit Pairing Code once.'
     };
   }
 
   try {
     const cleanDigits = phone.replace(/[^0-9]/g, '');
     const recipient = cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits;
-    const jid = `${recipient}@s.whatsapp.net`;
+    let targetJid = `${recipient}@s.whatsapp.net`;
 
-    const result = await socketInstance.sendMessage(jid, { text: message });
+    // Resolve canonical JID if onWhatsApp is supported
+    if (typeof socketInstance.onWhatsApp === 'function') {
+      try {
+        const checkPromise = socketInstance.onWhatsApp(targetJid);
+        const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve(null), 2500));
+        const results: any = await Promise.race([checkPromise, timeoutPromise]);
+        if (Array.isArray(results) && results[0]?.jid) {
+          targetJid = results[0].jid;
+        }
+      } catch {}
+    }
+
+    const result = await socketInstance.sendMessage(targetJid, { text: message });
     return {
       success: true,
       messageId: result?.key?.id || `baileys-${Date.now()}`
@@ -706,4 +672,3 @@ export async function sendWhatsAppEngineMessage(phone: string, message: string):
     };
   }
 }
-

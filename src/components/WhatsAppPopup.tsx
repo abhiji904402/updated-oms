@@ -17,6 +17,7 @@ import { useOMS } from '../lib/store';
 
 interface WhatsAppPopupProps {
   order: Order | null;
+  initialType?: WhatsAppTemplateType;
   onClose: () => void;
   onOpenQRScanner?: () => void;
 }
@@ -161,12 +162,18 @@ export function formatWhatsAppPhone(mobileNumber?: string): string {
   return clean;
 }
 
-export const WhatsAppPopup: React.FC<WhatsAppPopupProps> = ({ order, onClose }) => {
+export const WhatsAppPopup: React.FC<WhatsAppPopupProps> = ({ order, initialType = 'confirm', onClose }) => {
   const { isWhatsAppConnected, checkWhatsAppStatus, showNotification } = useOMS();
-  const [selectedType, setSelectedType] = useState<WhatsAppTemplateType>('confirm');
-  const [messageText, setMessageText] = useState(() => (order ? renderWhatsAppTemplate('confirm', order) : ''));
+  const [selectedType, setSelectedType] = useState<WhatsAppTemplateType>(initialType || 'confirm');
+  const [messageText, setMessageText] = useState(() => (order ? renderWhatsAppTemplate(initialType || 'confirm', order) : ''));
   const [isDirectSending, setIsDirectSending] = useState<boolean>(false);
   const [localConnected, setLocalConnected] = useState<boolean>(isWhatsAppConnected);
+
+  useEffect(() => {
+    if (order && initialType) {
+      setSelectedType(initialType);
+    }
+  }, [order?.id, initialType]);
 
   useEffect(() => {
     if (order) {

@@ -118,6 +118,7 @@ export const ConfirmDeliveryModal: React.FC<ConfirmDeliveryModalProps> = React.m
 
       if (remaining === 0) {
         setTimeLeftStr('Auto-confirming...');
+        confirmRiderDelivery(currentOrder.id, true);
       } else {
         setTimeLeftStr(`${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`);
       }
@@ -126,7 +127,7 @@ export const ConfirmDeliveryModal: React.FC<ConfirmDeliveryModalProps> = React.m
     updateTimer();
     const interval = setInterval(updateTimer, 1000);
     return () => clearInterval(interval);
-  }, [currentOrder]);
+  }, [currentOrder, confirmRiderDelivery]);
 
   // Handlers
   const handleConfirm = (orderId: string) => {
