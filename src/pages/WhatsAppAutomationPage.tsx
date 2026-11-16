@@ -71,6 +71,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
+  const [confirmingUnlink, setConfirmingUnlink] = useState<boolean>(false);
 
   // Queue & Logs State
   const [queueItems, setQueueItems] = useState<any[]>([]);
@@ -251,13 +252,19 @@ export const WhatsAppAutomationPage: React.FC = () => {
   };
 
   const handleDisconnect = async () => {
+    if (!confirmingUnlink) {
+      setConfirmingUnlink(true);
+      setTimeout(() => setConfirmingUnlink(false), 5000);
+      return;
+    }
+    setConfirmingUnlink(false);
     try {
       await fetch('/api/whatsapp/disconnect', { method: 'POST' });
-      setStatus({ connected: false, sessionState: 'disconnected', phoneNumber: '' });
+      setStatus({ connected: false, sessionState: 'disconnected', phoneNumber: '', hasExistingSession: false });
       setQrCode(null);
       setPairingCode(null);
       await checkWhatsAppStatus();
-      showNotification('WhatsApp session unlinked');
+      showNotification('WhatsApp session unlinked manually');
     } catch {}
   };
 
@@ -563,10 +570,21 @@ export const WhatsAppAutomationPage: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDisconnect}
-                className="px-2.5 py-1 rounded-xl bg-[#351520] hover:bg-rose-900/80 border border-rose-500/40 text-rose-300 text-[11px] font-extrabold transition cursor-pointer"
+                className={`px-2.5 py-1 rounded-xl border text-[11px] font-extrabold transition cursor-pointer ${
+                  confirmingUnlink
+                    ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white animate-pulse'
+                    : 'bg-[#351520] hover:bg-rose-900/80 border-rose-500/40 text-rose-300'
+                }`}
               >
-                Unlink
+                {confirmingUnlink ? 'Confirm Unlink?' : 'Unlink'}
               </button>
+            </div>
+          ) : status.hasExistingSession && status.sessionState === 'connecting' ? (
+            <div className="bg-emerald-950/60 border border-emerald-500/40 rounded-2xl px-3.5 py-2 flex items-center gap-2.5">
+              <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
+              <div className="text-xs font-extrabold text-emerald-300">
+                Reconnecting {formatDisplayPhone(status.savedPhoneNumber || status.phoneNumber)}...
+              </div>
             </div>
           ) : (
             <div className="bg-amber-950/60 border border-amber-500/40 rounded-2xl px-3.5 py-2 flex items-center gap-2.5">
@@ -723,10 +741,14 @@ export const WhatsAppAutomationPage: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleDisconnect}
-                    className="px-4 py-2.5 rounded-xl bg-[#2a121a] hover:bg-rose-950 border border-rose-500/40 text-rose-300 text-xs font-extrabold flex items-center gap-2 transition cursor-pointer"
+                    className={`px-4 py-2.5 rounded-xl border text-xs font-extrabold flex items-center gap-2 transition cursor-pointer ${
+                      confirmingUnlink
+                        ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white'
+                        : 'bg-[#2a121a] hover:bg-rose-950 border-rose-500/40 text-rose-300'
+                    }`}
                   >
                     <Power className="w-3.5 h-3.5" />
-                    <span>Unlink / Log Out WhatsApp</span>
+                    <span>{confirmingUnlink ? 'Click Again to Confirm Log Out' : 'Unlink / Log Out WhatsApp'}</span>
                   </button>
                 </div>
               </div>
@@ -837,6 +859,16 @@ export const WhatsAppAutomationPage: React.FC = () => {
                         Open WhatsApp &gt; Linked Devices &gt; Link a Device
                       </span>
                     </div>
+                  ) : status.hasExistingSession && status.sessionState === 'connecting' ? (
+                    <div className="p-8 rounded-2xl bg-[#071f18] border border-emerald-500/40 text-center max-w-md space-y-3">
+                      <RefreshCw className="w-10 h-10 text-emerald-400 mx-auto animate-spin" />
+                      <div className="text-sm font-bold text-white">
+                        Restoring Linked WhatsApp ({formatDisplayPhone(status.savedPhoneNumber || status.phoneNumber)})
+                      </div>
+                      <p className="text-xs text-emerald-200/80">
+                        Your WhatsApp session is safely saved — reconnecting automatically without requiring a QR scan.
+                      </p>
+                    </div>
                   ) : (
                     <div className="p-8 rounded-2xl bg-[#0b131e] border border-dashed border-slate-700 text-center max-w-md space-y-3">
                       <QrCode className="w-10 h-10 text-emerald-400 mx-auto opacity-80" />
@@ -849,7 +881,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => handleGenerateQR(true)}
+                    onClick={() => handleGenerateQR(Boolean(qrCode))}
                     disabled={isLoading}
                     className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-lg flex items-center gap-2 cursor-pointer"
                   >
@@ -961,10 +993,11 @@ export const WhatsAppAutomationPage: React.FC = () => {
                 {testResult.status === 'error' && (
                   <button
                     type="button"
-                    onClick={() => handleGenerateQR(true)}
-                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-extrabold shrink-0 cursor-pointer"
+                    onClick={() => handleCloudSync('restore')}
+                    disabled={isCloudSyncing}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-extrabold shrink-0 cursor-pointer disabled:opacity-50"
                   >
-                    Scan Fresh QR to Relink
+                    {isCloudSyncing ? 'Reconnecting...' : 'Reconnect Saved Session'}
                   </button>
                 )}
               </div>

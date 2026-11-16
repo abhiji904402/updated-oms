@@ -15,6 +15,9 @@ import {
   hasExistingSession,
   restoreSessionFromCloud,
   backupSessionToCloud,
+  ensureCloudBackupFromDiskIfEmpty,
+  extractIdentityFromCreds,
+  isAutoReconnectHalted,
   requestWhatsAppPairingCode,
   registerOnConnectedListener,
   getSelfInstanceId,
@@ -34,6 +37,7 @@ dotenv.config();
     const mirrored = await syncPeerAndCloudState(true);
     if (mirrored) {
       console.log(`🔗 [WhatsApp Sync] Live peer active (${getActivePeerUrl()}). Mirroring session without socket conflict!`);
+      ensureCloudBackupFromDiskIfEmpty().catch(() => {});
       return;
     }
 
@@ -43,6 +47,8 @@ dotenv.config();
       console.log('🔍 Checking Firebase Cloud for saved WhatsApp session backup...');
       const restored = await restoreSessionFromCloud();
       if (restored) hasSaved = true;
+    } else {
+      ensureCloudBackupFromDiskIfEmpty().catch(() => {});
     }
     if (hasSaved) {
       console.log('🚀 Found WhatsApp session (disk or cloud backup), auto-reconnecting in-house engine...');
@@ -594,6 +600,23 @@ async function tryConnectFirestore() {
       }
     });
 
+    // Now that Firestore hooks are wired, restore from Firestore if still disconnected or ensure cloud backup exists
+    (async () => {
+      try {
+        if (!isHoldingLiveSocket() && !getEngineState().alreadyLinkedOnOtherDevice && !isAutoReconnectHalted()) {
+          if (!hasExistingSession()) {
+            const restored = await restoreSessionFromCloud();
+            if (restored) {
+              console.log('🚀 [Firestore Bridge] Restored WhatsApp session from Firestore and reconnecting...');
+              await startWhatsAppEngine(false);
+            }
+          } else {
+            ensureCloudBackupFromDiskIfEmpty().catch(() => {});
+          }
+        }
+      } catch {}
+    })();
+
     // Real-time listener for deletion tombstones (prevents resurrection of deleted orders)
     onSnapshot(collection(firestoreDb, 'deleted_orders'), (snapshot) => {
       const delCache = cache['deleted_orders'];
@@ -1113,10 +1136,17 @@ function getWhatsAppConfig() {
     // External gateway active
     existing.sessionState = 'connected';
   } else {
+    const savedIdentity = hasExistingSession() ? extractIdentityFromCreds() : {};
+    const isReconnectingSaved = Boolean(savedIdentity.phoneNumber && !isAutoReconnectHalted());
     existing.connected = false;
-    existing.sessionState = (engine.sessionState === 'connecting' || engine.sessionState === 'pairing') ? engine.sessionState : 'disconnected';
+    existing.sessionState =
+      engine.sessionState === 'pairing'
+        ? 'pairing'
+        : (engine.sessionState === 'connecting' || isReconnectingSaved)
+          ? 'connecting'
+          : 'disconnected';
     existing.alreadyLinkedOnOtherDevice = false;
-    existing.phoneNumber = '';
+    existing.phoneNumber = isReconnectingSaved ? (savedIdentity.phoneNumber || '') : '';
   }
 
   cache['system_settings']?.map.set('whatsapp_config', existing);
@@ -1430,6 +1460,8 @@ setInterval(async () => {
   }
 }, 2000);
 
+let lastStatusCloudRestoreCheckAt = 0;
+
 // 1. GET /api/whatsapp/status
 apiRouter.get('/whatsapp/status', async (req, res) => {
   const isPeerProbe = req.headers['x-wa-peer-probe'] === '1' || req.query.peerProbe === '1';
@@ -1439,14 +1471,33 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
     await syncPeerAndCloudState(req.query.force === '1').catch(() => {});
   }
 
+  let hasSaved = hasExistingSession();
+  let engine = getEngineState();
+
+  // If local disk has no session yet (fresh container after cold restart) and not mirroring a peer, try cloud restore on demand
+  if (
+    !isPeerProbe &&
+    !hasSaved &&
+    !engine.connected &&
+    !engine.alreadyLinkedOnOtherDevice &&
+    !isAutoReconnectHalted() &&
+    engine.sessionState !== 'pairing' &&
+    (req.query.force === '1' || Date.now() - lastStatusCloudRestoreCheckAt > 15000)
+  ) {
+    lastStatusCloudRestoreCheckAt = Date.now();
+    const restored = await restoreSessionFromCloud().catch(() => false);
+    if (restored) {
+      hasSaved = true;
+      engine = getEngineState();
+    }
+  }
+
   const cfg = getWhatsAppConfig();
-  const engine = getEngineState();
-  const hasSaved = hasExistingSession();
   const isTrulyConnected = Boolean((engine.connected || engine.alreadyLinkedOnOtherDevice) && engine.phoneNumber);
   const pendingQueueCount = cache['whatsapp_pending_queue']?.map.size || 0;
 
-  // Only auto-start local engine if NOT mirroring a live peer and local creds exist
-  if (!isPeerProbe && hasSaved && !engine.connected && !engine.alreadyLinkedOnOtherDevice && engine.sessionState === 'disconnected') {
+  // Only auto-start local engine if NOT mirroring a live peer and valid paired creds exist
+  if (!isPeerProbe && hasSaved && !engine.connected && !engine.alreadyLinkedOnOtherDevice && !isAutoReconnectHalted() && engine.sessionState === 'disconnected') {
     startWhatsAppEngine(false).catch(() => {});
   }
 
@@ -1454,6 +1505,9 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
   if (isHoldingLiveSocket() && pendingQueueCount > 0 && !isFlushingWhatsAppQueue) {
     processPendingWhatsAppQueue().catch(() => {});
   }
+
+  const savedIdentity = hasSaved ? extractIdentityFromCreds() : {};
+  const isReconnectingExisting = Boolean(hasSaved && !isTrulyConnected && engine.sessionState !== 'pairing' && !isAutoReconnectHalted());
 
   if (isTrulyConnected) {
     cfg.connected = true;
@@ -1476,10 +1530,10 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
     cfg.phoneNumber = '';
   } else {
     cfg.connected = false;
-    cfg.sessionState = engine.sessionState === 'connecting' ? 'connecting' : 'disconnected';
+    cfg.sessionState = (engine.sessionState === 'connecting' || isReconnectingExisting) ? 'connecting' : 'disconnected';
     cfg.qrCode = engine.qrCode || null;
     cfg.alreadyLinkedOnOtherDevice = false;
-    cfg.phoneNumber = '';
+    cfg.phoneNumber = isReconnectingExisting ? (savedIdentity.phoneNumber || engine.phoneNumber || '') : '';
   }
 
   res.json({
@@ -1491,14 +1545,19 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
     connected: isTrulyConnected,
     alreadyLinkedOnOtherDevice: Boolean(engine.alreadyLinkedOnOtherDevice),
     hasExistingSession: hasSaved,
+    savedPhoneNumber: savedIdentity.phoneNumber || engine.phoneNumber || '',
     cloudSynced: Boolean(engine.cloudSynced || hasSaved || engine.alreadyLinkedOnOtherDevice),
     pendingQueueCount,
     isFlushingQueue: isFlushingWhatsAppQueue,
     inHouseEngine: {
       connected: isTrulyConnected,
-      sessionState: isTrulyConnected && engine.sessionState !== 'pairing' ? 'connected' : engine.sessionState,
-      phoneNumber: isTrulyConnected ? (engine.phoneNumber || '') : '',
-      userName: isTrulyConnected ? (engine.userName || 'Broomies Bakery') : '',
+      sessionState: isTrulyConnected && engine.sessionState !== 'pairing'
+        ? 'connected'
+        : isReconnectingExisting
+          ? 'connecting'
+          : engine.sessionState,
+      phoneNumber: isTrulyConnected ? (engine.phoneNumber || '') : (savedIdentity.phoneNumber || ''),
+      userName: isTrulyConnected ? (engine.userName || 'Broomies Bakery') : (savedIdentity.userName || ''),
       qrCode: engine.qrCode,
       pairingCode: engine.pairingCode,
       qrExpiresAt: engine.qrExpiresAt,
@@ -1648,8 +1707,27 @@ apiRouter.post('/whatsapp/generate-qr', async (req, res) => {
       });
     }
 
-    // Always start fresh engine when generating QR
-    await startWhatsAppEngine(true);
+    // Never wipe an existing valid session unless forceRelink === true
+    if (!forceRelink && (hasExistingSession() || (await restoreSessionFromCloud().catch(() => false)))) {
+      await startWhatsAppEngine(false);
+      for (let i = 0; i < 24; i++) {
+        const cur = getEngineState();
+        if (cur.connected && cur.phoneNumber) {
+          return res.json({
+            success: true,
+            connected: true,
+            alreadyLinked: true,
+            phoneNumber: cur.phoneNumber,
+            sessionState: 'connected',
+            message: 'Restored existing WhatsApp session without needing a new QR!'
+          });
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    // Only start fresh QR pairing when forceRelink is explicitly requested or no valid session exists
+    await startWhatsAppEngine(Boolean(forceRelink) || !hasExistingSession());
 
     // Wait up to 12 seconds for QR code to generate
     let attempts = 0;
@@ -1728,11 +1806,11 @@ apiRouter.post('/whatsapp/sync-cloud', async (req, res) => {
           : 'No cloud session found or already up to date.'
       });
     } else {
-      await backupSessionToCloud();
+      await backupSessionToCloud(true);
       return res.json({
         success: true,
         state: getEngineState(),
-        message: 'WhatsApp session backed up to Firebase Cloud! Will stay logged in before & after deploy.'
+        message: 'WhatsApp session backed up to Firebase Cloud! Will stay logged in across daily shutdowns & deployments.'
       });
     }
   } catch (err: any) {

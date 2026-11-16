@@ -787,14 +787,39 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const data = await res.json();
       waStatusCacheRef.current = { fetchedAt: Date.now(), data };
       const connected = Boolean(data.connected && data.phoneNumber);
-      setIsWhatsAppConnected(connected);
-      setPendingWhatsAppCount(data.pendingQueueCount || 0);
-      safeLocalStorageSet('broomies_wa_connected_v1', connected ? 'true' : 'false');
-      if (data.phoneNumber) {
+      const isReconnecting = Boolean(!connected && data.hasExistingSession && data.sessionState === 'connecting');
+
+      if (connected) {
+        setIsWhatsAppConnected(true);
+        safeLocalStorageSet('broomies_wa_connected_v1', 'true');
         safeLocalStorageSet('broomies_wa_phone_v1', data.phoneNumber);
+      } else if (isReconnecting) {
+        // Server has saved session and is waking socket up after idle/restart — keep optimistic state & retry soon
+        if (data.savedPhoneNumber || data.phoneNumber) {
+          safeLocalStorageSet('broomies_wa_phone_v1', data.savedPhoneNumber || data.phoneNumber);
+        }
+        setTimeout(() => {
+          fetch('/api/whatsapp/status')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((next) => {
+              if (!next) return;
+              waStatusCacheRef.current = { fetchedAt: Date.now(), data: next };
+              const nextConnected = Boolean(next.connected && next.phoneNumber);
+              setIsWhatsAppConnected(nextConnected);
+              setPendingWhatsAppCount(next.pendingQueueCount || 0);
+              safeLocalStorageSet('broomies_wa_connected_v1', nextConnected ? 'true' : 'false');
+            })
+            .catch(() => {});
+        }, 2500);
       } else {
-        localStorage.removeItem('broomies_wa_phone_v1');
+        setIsWhatsAppConnected(false);
+        safeLocalStorageSet('broomies_wa_connected_v1', 'false');
+        if (!data.hasExistingSession) {
+          localStorage.removeItem('broomies_wa_phone_v1');
+        }
       }
+
+      setPendingWhatsAppCount(data.pendingQueueCount || 0);
       return connected;
     } catch {
       return false;

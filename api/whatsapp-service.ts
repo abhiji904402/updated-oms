@@ -1,5 +1,6 @@
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import QRCode from 'qrcode';
 import pino from 'pino';
 
@@ -50,6 +51,9 @@ let startingPromise: Promise<WAEngineState> | null = null;
 let shouldReconnect = true;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let conflictRetryCount = 0;
+let auth401RetryCount = 0;
+let autoReconnectHaltedByPhone = false;
+let lastSocketActivityAt = 0;
 
 let activePeerUrl: string | null = null;
 let isSelfPeerUrl = false;
@@ -59,10 +63,12 @@ let triggeredPeerCloudBackupOnce = false;
 
 const sessionDir = path.join(process.cwd(), '.data', 'wa_session');
 const backupCredsPath = path.join(process.cwd(), '.data', 'wa_session_backup.json');
+const versionCachePath = path.join(process.cwd(), '.data', 'wa_version.json');
 const CLOUD_SESSION_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_cloud_session.json';
 const CLOUD_SESSION_ARCHIVE_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_cloud_session_archive.json';
 const CLOUD_LEADER_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_live_leader.json';
-const LEADER_TTL_MS = 45000;
+const LEADER_TTL_MS = 60000;
+const DEFAULT_WA_VERSION: [number, number, number] = [2, 3000, 1043857760];
 
 let cloudBackupTimer: NodeJS.Timeout | null = null;
 
@@ -89,8 +95,23 @@ export function getActivePeerUrl(): string | null {
   return activePeerUrl;
 }
 
+function isSocketWsAlive(sock: any): boolean {
+  if (!sock) return false;
+  const ws = sock.ws;
+  if (!ws) return true;
+  if (ws.isClosed === true || ws.isClosing === true) return false;
+  if (typeof ws.isOpen === 'boolean') return ws.isOpen;
+  if (typeof ws.readyState === 'number') return ws.readyState === 1;
+  return true;
+}
+
 export function isHoldingLiveSocket(): boolean {
-  return Boolean(socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice);
+  return Boolean(
+    socketInstance &&
+    state.connected &&
+    !state.alreadyLinkedOnOtherDevice &&
+    isSocketWsAlive(socketInstance)
+  );
 }
 
 export function invalidateMirrorState(): void {
@@ -104,7 +125,23 @@ export function invalidateMirrorState(): void {
   }
 }
 
-// Extract saved phone & name from creds.json ONLY if genuinely registered/paired
+// Validate whether a Baileys creds object represents a genuinely paired Multi-Device link.
+// IMPORTANT: Baileys v7 QR pairing populates `me.id` + `account` + `signalIdentities` while
+// leaving `registered: false` (only phone pairing-code sets `registered: true`).
+export function isValidPairedCreds(rawParsed: any): boolean {
+  if (!rawParsed || typeof rawParsed !== 'object') return false;
+  const creds = rawParsed?.creds && typeof rawParsed.creds === 'object' ? rawParsed.creds : rawParsed;
+  const meId = creds?.me?.id;
+  if (!meId || typeof meId !== 'string' || meId.length < 5) return false;
+  const hasPairedProof =
+    creds?.registered === true ||
+    Boolean(creds?.account) ||
+    (Array.isArray(creds?.signalIdentities) && creds.signalIdentities.length > 0) ||
+    Boolean(creds?.lastAccountSyncTimestamp);
+  return Boolean(hasPairedProof);
+}
+
+// Extract saved phone & name from creds.json when genuinely paired
 export function extractIdentityFromCreds(): { phoneNumber?: string; userName?: string; registered?: boolean } {
   try {
     const candidates = [
@@ -116,9 +153,9 @@ export function extractIdentityFromCreds(): { phoneNumber?: string; userName?: s
         const raw = fs.readFileSync(file, 'utf-8');
         if (raw && raw.length > 100) {
           const parsed = JSON.parse(raw);
-          const isRegistered = parsed?.registered === true || Boolean(parsed?.creds?.registered === true);
-          const me = parsed?.me || parsed?.creds?.me;
-          if (me && me.id && isRegistered) {
+          if (isValidPairedCreds(parsed)) {
+            const creds = parsed?.creds && typeof parsed.creds === 'object' ? parsed.creds : parsed;
+            const me = creds?.me;
             const cleanPhone = String(me.id).split(':')[0].replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
             if (cleanPhone) {
               return {
@@ -302,11 +339,12 @@ export async function syncPeerAndCloudState(force = false): Promise<boolean> {
   return peerProbeInFlight;
 }
 
-// Backup ONLY truly registered, connected session files cleanly (< 450 KB so Firestore & RTDB never reject/bloat)
-export async function backupSessionToCloud(): Promise<void> {
+// Backup paired session files cleanly (gzip-compressed so ALL Signal keys + lid-mappings fit well under 450 KB)
+export async function backupSessionToCloud(allowWhenReconnecting = false, allowDiskSeedWhenEmpty = false): Promise<void> {
   try {
     if (!fs.existsSync(sessionDir)) return;
-    if (!state.connected || state.alreadyLinkedOnOtherDevice || !socketInstance) {
+    if (state.alreadyLinkedOnOtherDevice && !allowDiskSeedWhenEmpty) return;
+    if (!allowWhenReconnecting && !allowDiskSeedWhenEmpty && (!state.connected || !socketInstance)) {
       return;
     }
 
@@ -319,15 +357,12 @@ export async function backupSessionToCloud(): Promise<void> {
     } catch {
       return;
     }
-    // CRITICAL: Never overwrite valid Cloud Backup with an unregistered / unpaired creds.json!
-    if (!parsedCreds || parsedCreds.registered !== true || !parsedCreds.me?.id) {
+    // CRITICAL: Never overwrite valid Cloud Backup with an unpaired creds.json!
+    if (!isValidPairedCreds(parsedCreds)) {
       return;
     }
 
     const fileNames = fs.readdirSync(sessionDir);
-    const files: { name: string; content: string }[] = [];
-
-    // Filter out bulky tctoken-* files (thousands of tiny privacy tokens that exceed Firestore's 1 MiB cap)
     const prioritized = [...fileNames]
       .filter((n) => n.endsWith('.json') && !n.startsWith('tctoken-'))
       .sort((a, b) => {
@@ -337,32 +372,57 @@ export async function backupSessionToCloud(): Promise<void> {
         if (!a.startsWith('app-state-sync-') && b.startsWith('app-state-sync-')) return 1;
         if (a.startsWith('session-') && !b.startsWith('session-')) return -1;
         if (!a.startsWith('session-') && b.startsWith('session-')) return 1;
+        if (a.startsWith('sender-key-') && !b.startsWith('sender-key-')) return -1;
+        if (!a.startsWith('sender-key-') && b.startsWith('sender-key-')) return 1;
+        if (a.startsWith('device-list-') && !b.startsWith('device-list-')) return -1;
+        if (!a.startsWith('device-list-') && b.startsWith('device-list-')) return 1;
+        if (a.startsWith('lid-mapping-') && !b.startsWith('lid-mapping-')) return -1;
+        if (!a.startsWith('lid-mapping-') && b.startsWith('lid-mapping-')) return 1;
         return a.localeCompare(b);
       });
 
-    let totalBytes = 0;
-    let preKeyCount = 0;
-    for (const name of prioritized) {
-      if (name.startsWith('pre-key-')) {
-        if (preKeyCount >= 150) continue;
-        preKeyCount++;
-      }
-      try {
-        const content = fs.readFileSync(path.join(sessionDir, name), 'utf-8');
-        if (content && content.length > 5) {
-          if (totalBytes + content.length > 420000 && name !== 'creds.json') {
-            continue; // Stay comfortably under 500KB (safe for both RTDB & Firestore 1MB limit)
-          }
-          files.push({ name, content });
-          totalBytes += content.length;
+    const collectFiles = (maxLidMappings: number, maxPreKeys: number) => {
+      const collected: { name: string; content: string }[] = [];
+      let lidCount = 0;
+      let preKeyCount = 0;
+      for (const name of prioritized) {
+        if (name.startsWith('lid-mapping-')) {
+          if (lidCount >= maxLidMappings) continue;
+          lidCount++;
         }
-      } catch {}
-    }
+        if (name.startsWith('pre-key-')) {
+          if (preKeyCount >= maxPreKeys) continue;
+          preKeyCount++;
+        }
+        try {
+          const content = fs.readFileSync(path.join(sessionDir, name), 'utf-8');
+          if (content && content.length > 5) {
+            collected.push({ name, content });
+          }
+        } catch {}
+      }
+      return collected;
+    };
+
+    let files = collectFiles(1500, 200);
     if (files.length === 0) return;
+
+    let compressedFilesBase64 = zlib.gzipSync(JSON.stringify(files), { level: 6 }).toString('base64');
+    if (compressedFilesBase64.length > 720000) {
+      files = collectFiles(400, 120);
+      compressedFilesBase64 = zlib.gzipSync(JSON.stringify(files), { level: 6 }).toString('base64');
+    }
+    if (compressedFilesBase64.length > 720000) {
+      files = collectFiles(100, 60);
+      compressedFilesBase64 = zlib.gzipSync(JSON.stringify(files), { level: 6 }).toString('base64');
+    }
 
     const cleanPhone = String(parsedCreds.me.id).split(':')[0].replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
     const payload = {
-      files,
+      format: 'gzip-v1',
+      compressedFilesBase64,
+      fileCount: files.length,
+      meId: parsedCreds.me.id,
       phoneNumber: state.phoneNumber || (cleanPhone ? `+${cleanPhone}` : undefined),
       userName: state.userName || parsedCreds.me?.name || 'Broomies Bakery',
       connected: true,
@@ -391,6 +451,18 @@ export async function backupSessionToCloud(): Promise<void> {
   }
 }
 
+// Bootstrap Cloud Backup from local disk ONLY if Cloud Session is currently empty (prevents losing QR link across restarts)
+export async function ensureCloudBackupFromDiskIfEmpty(): Promise<void> {
+  try {
+    if (!hasExistingSession()) return;
+    const cloudCheck = await fetch(`${CLOUD_SESSION_URL}?shallow=true`).catch(() => null);
+    const cloudVal = cloudCheck && cloudCheck.ok ? await cloudCheck.json().catch(() => null) : null;
+    if (!cloudVal) {
+      await backupSessionToCloud(true, true);
+    }
+  } catch {}
+}
+
 // Debounced cloud backup
 export function scheduleCloudBackup(): void {
   if (cloudBackupTimer) clearTimeout(cloudBackupTimer);
@@ -399,15 +471,25 @@ export function scheduleCloudBackup(): void {
   }, 2000);
 }
 
-// Periodic cloud backup + leader lease heartbeat every 20s while socket is active
+// Periodic cloud backup + leader lease heartbeat + overnight dead-socket watchdog every 20s
 setInterval(() => {
   if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice) {
+    if (!isSocketWsAlive(socketInstance)) {
+      console.warn('⚠️ [WhatsApp Watchdog] Underlying WebSocket closed (idle/sleep). Reconnecting cleanly without logging out...');
+      cleanupExistingSocket();
+      state.connected = false;
+      state.sessionState = 'connecting';
+      if (shouldReconnect && !autoReconnectHaltedByPhone) {
+        startWhatsAppEngine(false).catch(() => {});
+      }
+      return;
+    }
     publishLeaderLease(true).catch(() => {});
   }
 }, 20000);
 
 setInterval(() => {
-  if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice) {
+  if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice && isSocketWsAlive(socketInstance)) {
     backupSessionToCloud().catch(() => {});
   }
 }, 5 * 60 * 1000);
@@ -446,13 +528,32 @@ export function ensureWhatsappRustBridgePatch(): void {
 }
 ensureWhatsappRustBridgePatch();
 
+function unpackBackupFiles(data: any): { name: string; content: string }[] | null {
+  if (!data || typeof data !== 'object') return null;
+  if (data.format === 'gzip-v1' && typeof data.compressedFilesBase64 === 'string') {
+    try {
+      const buf = Buffer.from(data.compressedFilesBase64, 'base64');
+      const jsonStr = zlib.gunzipSync(buf).toString('utf-8');
+      const parsed = JSON.parse(jsonStr);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(data.files) && data.files.length > 0) {
+    return data.files;
+  }
+  return null;
+}
+
 function isValidBackupPayload(data: any): boolean {
-  if (!data || !Array.isArray(data.files) || data.files.length === 0) return false;
-  const credsFile = data.files.find((f: any) => f?.name === 'creds.json');
+  const files = unpackBackupFiles(data);
+  if (!files || files.length === 0) return false;
+  const credsFile = files.find((f: any) => f?.name === 'creds.json');
   if (!credsFile?.content) return false;
   try {
     const parsed = JSON.parse(credsFile.content);
-    return Boolean(parsed && parsed.registered === true && parsed.me?.id);
+    return isValidPairedCreds(parsed);
   } catch {
     return false;
   }
@@ -478,17 +579,19 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
         if (isValidBackupPayload(candidate)) data = candidate;
       }
     }
-    if (!data) return false;
+    const unpackedFiles = unpackBackupFiles(data);
+    if (!data || !unpackedFiles) return false;
 
     if (!fs.existsSync(sessionDir)) {
       fs.mkdirSync(sessionDir, { recursive: true });
     }
 
     let hasCreds = false;
-    for (const item of data.files) {
+    for (const item of unpackedFiles) {
       if (item && item.name && item.content) {
-        fs.writeFileSync(path.join(sessionDir, item.name), item.content, 'utf-8');
-        if (item.name === 'creds.json') {
+        const safeName = path.basename(String(item.name));
+        fs.writeFileSync(path.join(sessionDir, safeName), item.content, 'utf-8');
+        if (safeName === 'creds.json') {
           hasCreds = true;
           try {
             fs.writeFileSync(backupCredsPath, item.content, 'utf-8');
@@ -499,6 +602,7 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
 
     if (hasCreds) {
       state.cloudSynced = true;
+      autoReconnectHaltedByPhone = false;
       const id = extractIdentityFromCreds();
       if (id.phoneNumber) state.phoneNumber = id.phoneNumber;
       if (id.userName) state.userName = id.userName;
@@ -519,20 +623,26 @@ export function restoreBackupCreds(): boolean {
     }
     const credsPath = path.join(sessionDir, 'creds.json');
     if (fs.existsSync(credsPath) && fs.statSync(credsPath).size > 200) {
-      const id = extractIdentityFromCreds();
-      if (id.phoneNumber && !state.phoneNumber) state.phoneNumber = id.phoneNumber;
-      if (id.userName && !state.userName) state.userName = id.userName;
-      return true;
+      const parsed = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+      if (isValidPairedCreds(parsed)) {
+        const id = extractIdentityFromCreds();
+        if (id.phoneNumber && !state.phoneNumber) state.phoneNumber = id.phoneNumber;
+        if (id.userName && !state.userName) state.userName = id.userName;
+        return true;
+      }
     }
 
     if (fs.existsSync(backupCredsPath)) {
       const raw = fs.readFileSync(backupCredsPath, 'utf-8');
       if (raw && raw.length > 200) {
-        fs.writeFileSync(credsPath, raw, 'utf-8');
-        const id = extractIdentityFromCreds();
-        if (id.phoneNumber) state.phoneNumber = id.phoneNumber;
-        if (id.userName) state.userName = id.userName;
-        return true;
+        const parsed = JSON.parse(raw);
+        if (isValidPairedCreds(parsed)) {
+          fs.writeFileSync(credsPath, raw, 'utf-8');
+          const id = extractIdentityFromCreds();
+          if (id.phoneNumber) state.phoneNumber = id.phoneNumber;
+          if (id.userName) state.userName = id.userName;
+          return true;
+        }
       }
     }
   } catch (err) {
@@ -548,9 +658,12 @@ export function backupCreds(): void {
     if (fs.existsSync(credsPath)) {
       const raw = fs.readFileSync(credsPath, 'utf-8');
       if (raw && raw.length > 200) {
-        const backupDir = path.join(process.cwd(), '.data');
-        if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
-        fs.writeFileSync(backupCredsPath, raw, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (isValidPairedCreds(parsed)) {
+          const backupDir = path.join(process.cwd(), '.data');
+          if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+          fs.writeFileSync(backupCredsPath, raw, 'utf-8');
+        }
       }
     }
   } catch (err) {
@@ -559,7 +672,7 @@ export function backupCreds(): void {
   scheduleCloudBackup();
 }
 
-// Check if valid REGISTERED credentials exist on disk or backup
+// Check if valid PAIRED credentials exist on disk or backup
 export function hasExistingSession(): boolean {
   try {
     const credsPath = path.join(sessionDir, 'creds.json');
@@ -568,13 +681,13 @@ export function hasExistingSession(): boolean {
       if (stat.size > 200) {
         const content = fs.readFileSync(credsPath, 'utf-8');
         const parsed = JSON.parse(content);
-        if (parsed && parsed.registered === true && parsed.me?.id) return true;
+        if (isValidPairedCreds(parsed)) return true;
       }
     }
     if (fs.existsSync(backupCredsPath)) {
       const raw = fs.readFileSync(backupCredsPath, 'utf-8');
       const parsed = JSON.parse(raw);
-      if (parsed && parsed.registered === true && parsed.me?.id) {
+      if (isValidPairedCreds(parsed)) {
         return restoreBackupCreds();
       }
     }
@@ -582,6 +695,10 @@ export function hasExistingSession(): boolean {
   } catch {
     return false;
   }
+}
+
+export function isAutoReconnectHalted(): boolean {
+  return autoReconnectHaltedByPhone;
 }
 
 function cleanupExistingSocket() {
@@ -624,8 +741,16 @@ function wipeDeadCredentials(includeCloud = false) {
   }
 }
 
-// Get current live state
+// Get current live state (self-heals stale half-open sockets after container sleep)
 export function getEngineState(): WAEngineState {
+  if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice && !isSocketWsAlive(socketInstance)) {
+    cleanupExistingSocket();
+    state.connected = false;
+    state.sessionState = hasExistingSession() ? 'connecting' : 'disconnected';
+    if (shouldReconnect && !autoReconnectHaltedByPhone && !startingPromise) {
+      startWhatsAppEngine(false).catch(() => {});
+    }
+  }
   if (!state.phoneNumber && hasExistingSession()) {
     const id = extractIdentityFromCreds();
     if (id.phoneNumber) {
@@ -643,7 +768,7 @@ export function getEngineState(): WAEngineState {
 
 // Initialize Baileys WhatsApp Socket with single-instance mutex + live peer awareness
 export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEngineState> {
-  if (!forceNewSession && socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice) {
+  if (!forceNewSession && isHoldingLiveSocket()) {
     return getEngineState();
   }
 
@@ -669,11 +794,13 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
     cleanupExistingSocket();
 
     shouldReconnect = true;
+    autoReconnectHaltedByPhone = false;
     state.lastError = null;
 
     try {
       if (forceNewSession) {
         conflictRetryCount = 0;
+        auth401RetryCount = 0;
         activePeerUrl = null;
         state.activePeerUrl = null;
         // Only clear local directory so a fresh QR/pairing starts; keep cloud until explicit Unlink or new pair overwrites it
@@ -754,12 +881,27 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
       const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
       const silentLogger = pino({ level: 'silent' });
 
-      let version: [number, number, number] = [2, 3000, 1015901307];
+      let version: [number, number, number] = [...DEFAULT_WA_VERSION];
+      try {
+        if (fs.existsSync(versionCachePath)) {
+          const cachedV = JSON.parse(fs.readFileSync(versionCachePath, 'utf-8'));
+          if (Array.isArray(cachedV?.version) && cachedV.version.length === 3) {
+            version = cachedV.version as [number, number, number];
+          }
+        }
+      } catch {}
       try {
         const vPromise = fetchLatestBaileysVersion();
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000));
+        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000));
         const vData: any = await Promise.race([vPromise, timeoutPromise]);
-        if (vData?.version) version = vData.version as [number, number, number];
+        if (vData?.version && Array.isArray(vData.version) && vData.version.length === 3) {
+          version = vData.version as [number, number, number];
+          try {
+            const dataDir = path.dirname(versionCachePath);
+            if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+            fs.writeFileSync(versionCachePath, JSON.stringify({ version, updatedAt: Date.now() }), 'utf-8');
+          } catch {}
+        }
       } catch {}
 
       const authPayload = typeof makeCacheableSignalKeyStore === 'function'
@@ -785,12 +927,14 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
       });
 
       socketInstance = sock;
+      lastSocketActivityAt = Date.now();
 
-      // Credentials update handler (only backup to Cloud once genuinely paired & connected)
+      // Credentials update handler (backup both QR-linked and pairing-code-linked sessions cleanly)
       sock.ev.on('creds.update', async () => {
         try {
+          lastSocketActivityAt = Date.now();
           await saveCreds();
-          if (sock.authState?.creds?.registered === true && state.connected && !state.alreadyLinkedOnOtherDevice) {
+          if (isValidPairedCreds(sock.authState?.creds) && !state.alreadyLinkedOnOtherDevice) {
             const id = extractIdentityFromCreds();
             if (id.phoneNumber) {
               state.phoneNumber = id.phoneNumber;
@@ -805,6 +949,7 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
       // Connection update handler
       sock.ev.on('connection.update', async (update: any) => {
+        lastSocketActivityAt = Date.now();
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -831,6 +976,8 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
         if (connection === 'open') {
           conflictRetryCount = 0;
+          auth401RetryCount = 0;
+          autoReconnectHaltedByPhone = false;
           activePeerUrl = null;
           state.activePeerUrl = null;
           state.connected = true;
@@ -849,8 +996,9 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
             state.phoneNumber = cleanPhone ? `+${cleanPhone}` : state.phoneNumber;
             state.userName = sock.user.name || state.userName || 'Broomies Bakery';
           }
+          try { await saveCreds(); } catch {}
           backupCreds();
-          backupSessionToCloud().catch(() => {});
+          backupSessionToCloud(true).catch(() => {});
           publishLeaderLease(true).catch(() => {});
           console.log('✅ WhatsApp Multi-Device Connected! Phone:', state.phoneNumber);
 
@@ -865,29 +1013,57 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
         if (connection === 'close') {
           const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+          const errRaw = (() => {
+            try { return JSON.stringify(lastDisconnect?.error || {}); } catch { return String(lastDisconnect?.error || ''); }
+          })();
+          const isExplicitDeviceRemoved = /device_removed|intentional logout/i.test(errRaw);
           const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
           const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
           const isReplaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
 
-          console.log(`WhatsApp connection closed. Status Code: ${statusCode}`);
+          console.log(`WhatsApp connection closed. Status Code: ${statusCode}. Detail: ${errRaw.slice(0, 220)}`);
           state.isSocketHolder = false;
 
           if (isLoggedOut) {
             cleanupExistingSocket();
-            // Before assuming phone logged out, check if an external live peer actually holds the session!
+            // 1. Before assuming phone logged out, check if an external live peer actually holds the session!
             const peerAlive = await syncPeerAndCloudState(true);
             if (peerAlive) {
               console.log('ℹ️ Local socket closed (401), but Live Peer holds active session. Switched cleanly to Mirror Mode.');
-              wipeDeadCredentials(false);
               return;
             }
-            wipeDeadCredentials(false);
+
+            // 2. If NOT explicitly removed by phone, attempt automatic self-heal recovery from local/cloud archive
+            //    so overnight sleep / transient conflict never silently logs the user out!
+            if (!isExplicitDeviceRemoved && shouldReconnect && auth401RetryCount < 2) {
+              auth401RetryCount++;
+              console.log(`🔄 Transient 401 detected without device_removed. Attempting recovery #${auth401RetryCount} from Cloud/Disk without logging out...`);
+              state.connected = false;
+              state.sessionState = 'connecting';
+              const delayMs = auth401RetryCount === 1 ? 3500 : 9000;
+              if (reconnectTimer) clearTimeout(reconnectTimer);
+              reconnectTimer = setTimeout(async () => {
+                try {
+                  if (auth401RetryCount === 1) {
+                    await restoreSessionFromCloud();
+                  }
+                  await startWhatsAppEngine(false);
+                } catch {}
+              }, delayMs);
+              return;
+            }
+
+            // 3. Confirmed device_removed on phone or repeated 401 failure: halt reconnect loop cleanly,
+            //    NEVER delete Cloud Archive unless user explicitly clicks Manual Unlink!
+            autoReconnectHaltedByPhone = true;
             state.connected = false;
             state.alreadyLinkedOnOtherDevice = false;
             state.phoneNumber = undefined;
             state.userName = undefined;
             state.sessionState = 'disconnected';
-            state.lastError = 'Session requires fresh link. Click Generate QR Code or Restore Cloud Session.';
+            state.lastError = isExplicitDeviceRemoved
+              ? 'WhatsApp was unlinked from your phone (Linked Devices). Scan QR Code to link again.'
+              : 'Session requires re-verification. Click Generate QR Code or Restore Cloud Session.';
             return;
           }
 
@@ -925,9 +1101,10 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
             return;
           }
 
-          // Transient network error (408, 428, 500, 503, etc.) -> keep session & reconnect quickly!
+          // Transient network error (408, 428, 500, 503, idle timeout) -> keep session & reconnect quickly!
           if (shouldReconnect) {
-            state.sessionState = state.phoneNumber ? 'connected' : 'connecting';
+            state.connected = false;
+            state.sessionState = hasExistingSession() ? 'connecting' : 'disconnected';
             if (reconnectTimer) clearTimeout(reconnectTimer);
             reconnectTimer = setTimeout(() => {
               startWhatsAppEngine(false).catch(() => {});
@@ -1101,12 +1278,14 @@ export async function sendWhatsAppEngineMessage(phone: string, message: string):
   }
 }
 
-// Graceful shutdown handover: close WS cleanly WITHOUT logging out, backup registered session, release lease
+// Graceful shutdown handover: close WS cleanly WITHOUT logging out, backup paired session, release lease
 const handleProcessShutdown = async () => {
-  if (socketInstance && state.connected && !state.alreadyLinkedOnOtherDevice) {
+  if (hasExistingSession() && !state.alreadyLinkedOnOtherDevice) {
     try {
-      await backupSessionToCloud();
+      await backupSessionToCloud(true);
     } catch {}
+  }
+  if (socketInstance) {
     try {
       socketInstance.end?.(undefined);
       socketInstance = null;
