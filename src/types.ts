@@ -27,6 +27,8 @@ export type DeliveryType = 'delivery' | 'pickup';
 
 export type PaymentType = 'cash' | 'online' | 'upi' | 'part' | 'full' | 'due';
 
+export type CustomerSatisfaction = 'satisfied' | 'changes_requested';
+
 export interface Order {
   id: string;
   order_number: number;
@@ -75,6 +77,10 @@ export interface Order {
   rider_delivered?: boolean;
   delivery_confirmation_pending?: boolean;
   otp?: string;
+  customer_satisfaction?: CustomerSatisfaction | null;
+  customer_satisfaction_note?: string;
+  customer_satisfaction_at?: string | null;
+  customer_satisfaction_by?: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -3,22 +3,13 @@ import { useOMS } from '../lib/store';
 import { Order } from '../types';
 import { isOrderForToday } from '../lib/orderLogic';
 import { matchesOutlet } from '../lib/outletUtils';
-import { getTodayDateStr, getCountdownInfo, formatTo12Hour } from '../lib/timeUtils';
-import { BellRing, Check } from 'lucide-react';
+import { getTodayDateStr, getCountdownInfo, formatTo12Hour, playGentleReminderChime } from '../lib/timeUtils';
+import { BellRing, Check, Volume2, VolumeX } from 'lucide-react';
 
 export const ManagerAlarmSystem: React.FC = () => {
   const { session, orders } = useOMS();
   const [ackedAlarms, setAckedAlarms] = useState<Set<string>>(new Set());
   const [activeAlarmOrder, setActiveAlarmOrder] = useState<Order | null>(null);
-  
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  // Initialize audio object once
-  useEffect(() => {
-    if (!audioRef.current) {
-      // Offline sound init
-    }
-  }, []);
 
   const ordersRef = useRef(orders);
   useEffect(() => {
@@ -98,64 +89,39 @@ export const ManagerAlarmSystem: React.FC = () => {
 };
 
 const AlarmModal: React.FC<{ order: Order, onAcknowledge: () => void }> = ({ order, onAcknowledge }) => {
-      // Web Audio API for synthetic continuous beep
+  const [isMuted, setIsMuted] = useState(false);
+
+  // Gentle, pleasant marimba chime every 4 seconds (max 6 chimes) until muted or acknowledged
   useEffect(() => {
-    let audioCtx: AudioContext;
-    try {
-      audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-    } catch (e) {
-      console.error('AudioContext not supported', e);
-      return;
-    }
-    
-    let intervalId: any;
+    if (isMuted) return;
 
-    const playBeep = () => {
-      try {
-        if (audioCtx.state === 'suspended') {
-          audioCtx.resume();
-        }
-        const oscillator = audioCtx.createOscillator();
-        const gainNode = audioCtx.createGain();
-        
-        oscillator.type = 'square';
-        oscillator.frequency.setValueAtTime(880, audioCtx.currentTime); // A5 note
-        
-        gainNode.gain.setValueAtTime(0, audioCtx.currentTime);
-        gainNode.gain.linearRampToValueAtTime(1.0, audioCtx.currentTime + 0.05); // High volume
-        gainNode.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.3);
-        
-        oscillator.connect(gainNode);
-        gainNode.connect(audioCtx.destination);
-        
-        oscillator.start();
-        oscillator.stop(audioCtx.currentTime + 0.3);
-      } catch (err) {
-        console.error('Error playing beep', err);
-      }
+    let chimeCount = 0;
+    const triggerChime = () => {
+      if (chimeCount >= 6) return;
+      chimeCount += 1;
+      playGentleReminderChime();
     };
 
-    // Play a sequence of 3 quick beeps every 1.5 seconds endlessly until closed
-    const playAlarmSequence = () => {
-      playBeep();
-      setTimeout(playBeep, 200);
-      setTimeout(playBeep, 400);
-    };
-
-    intervalId = setInterval(playAlarmSequence, 1500);
-    playAlarmSequence();
+    triggerChime();
+    const intervalId = setInterval(triggerChime, 4000);
 
     return () => {
       clearInterval(intervalId);
-      if (audioCtx && audioCtx.state !== 'closed') {
-        audioCtx.close().catch(() => {});
-      }
     };
-  }, []);
+  }, [isMuted, order.id]);
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-sm animate-in fade-in duration-200" onClick={(e) => e.stopPropagation()}>
-      <div className="bg-rose-950 border-2 border-rose-500 rounded-2xl w-full max-w-sm shadow-2xl shadow-rose-900/50 overflow-hidden text-center p-6 space-y-6">
+      <div className="relative bg-rose-950 border-2 border-rose-500 rounded-2xl w-full max-w-sm shadow-2xl shadow-rose-900/50 overflow-hidden text-center p-6 space-y-6">
+        <button
+          type="button"
+          onClick={() => setIsMuted((prev) => !prev)}
+          className="absolute top-3 right-3 p-2 rounded-xl bg-rose-900/60 hover:bg-rose-800/80 text-rose-200 transition"
+          title={isMuted ? 'Unmute chime' : 'Mute chime'}
+        >
+          {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+        </button>
+
         <div className="flex justify-center">
           <div className="w-20 h-20 bg-rose-500/20 rounded-full flex items-center justify-center animate-pulse">
             <BellRing className="w-10 h-10 text-rose-400 animate-bounce" />

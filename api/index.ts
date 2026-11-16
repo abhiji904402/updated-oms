@@ -16,14 +16,28 @@ import {
   restoreSessionFromCloud,
   backupSessionToCloud,
   requestWhatsAppPairingCode,
-  registerOnConnectedListener
+  registerOnConnectedListener,
+  getSelfInstanceId,
+  getActivePeerUrl,
+  isHoldingLiveSocket,
+  syncPeerAndCloudState,
+  invalidateMirrorState,
+  setWhatsAppCloudHooks
 } from './whatsapp-service.ts';
 
 dotenv.config();
 
-// Auto-reconnect existing WhatsApp session (checks local disk + persistent Firebase Cloud)
+// Auto-reconnect existing WhatsApp session OR mirror active live peer (zero socket conflicts!)
 (async () => {
   try {
+    // 1. Check if another live instance (e.g., https://br-oms.ai.studio) already holds the socket
+    const mirrored = await syncPeerAndCloudState(true);
+    if (mirrored) {
+      console.log(`🔗 [WhatsApp Sync] Live peer active (${getActivePeerUrl()}). Mirroring session without socket conflict!`);
+      return;
+    }
+
+    // 2. Otherwise check local disk or cloud backup
     let hasSaved = hasExistingSession();
     if (!hasSaved) {
       console.log('🔍 Checking Firebase Cloud for saved WhatsApp session backup...');
@@ -82,6 +96,7 @@ interface CollectionCache {
 
 const cache: Record<string, CollectionCache> = {
   'orders': { map: new Map(), version: 1, lastUpdated: 0, isReady: false },
+  'deleted_orders': { map: new Map(), version: 1, lastUpdated: 0, isReady: false },
   'delivery_partners': { map: new Map(), version: 1, lastUpdated: 0, isReady: false },
   'outlet_locations': { map: new Map(), version: 1, lastUpdated: 0, isReady: false },
   'system_settings': { map: new Map(), version: 1, lastUpdated: 0, isReady: false },
@@ -158,24 +173,45 @@ function loadFromDisk() {
   console.log(`[Realtime DB Engine] Ready with ${cache['orders'].map.size} total orders.`);
 }
 
-// Debounced disk snapshot persistence
+// Non-blocking atomic disk snapshot persistence
 let diskSaveTimer: NodeJS.Timeout | null = null;
+let isDiskWriteActive = false;
+let needsAnotherDiskWrite = false;
+
+async function commitDiskWriteAsync() {
+  if (isDiskWriteActive) {
+    needsAnotherDiskWrite = true;
+    return;
+  }
+  isDiskWriteActive = true;
+  try {
+    const exportObj: Record<string, Record<string, any>> = {};
+    for (const [coll, c] of Object.entries(cache)) {
+      exportObj[coll] = {};
+      for (const [k, v] of c.map.entries()) {
+        exportObj[coll][k] = v;
+      }
+    }
+    const json = JSON.stringify(exportObj);
+    const tmpFile = `${DB_FILE}.tmp`;
+    await fs.promises.writeFile(tmpFile, json, 'utf-8');
+    await fs.promises.rename(tmpFile, DB_FILE);
+  } catch (err) {
+    console.warn('[Realtime DB] Error persisting snapshot to disk:', err);
+  } finally {
+    isDiskWriteActive = false;
+    if (needsAnotherDiskWrite) {
+      needsAnotherDiskWrite = false;
+      setTimeout(() => { commitDiskWriteAsync().catch(() => {}); }, 250);
+    }
+  }
+}
+
 function persistToDisk() {
   if (diskSaveTimer) clearTimeout(diskSaveTimer);
   diskSaveTimer = setTimeout(() => {
-    try {
-      const exportObj: Record<string, Record<string, any>> = {};
-      for (const [coll, c] of Object.entries(cache)) {
-        exportObj[coll] = {};
-        for (const [k, v] of c.map.entries()) {
-          exportObj[coll][k] = v;
-        }
-      }
-      fs.writeFileSync(DB_FILE, JSON.stringify(exportObj), 'utf-8');
-    } catch (err) {
-      console.warn('[Realtime DB] Error persisting snapshot to disk:', err);
-    }
-  }, 200);
+    commitDiskWriteAsync().catch(() => {});
+  }, 400);
 }
 
 loadFromDisk();
@@ -193,6 +229,44 @@ function sanitizeForFirestoreBatch(rawDoc: any): Record<string, any> {
     clean[k] = v;
   }
   return clean;
+}
+
+function isRealImagePayload(val: any): val is string {
+  if (typeof val !== 'string') return false;
+  const s = val.trim();
+  if (!s || s.startsWith('[') || s.startsWith('/api/orders/')) return false;
+  if (s.startsWith('data:') && s.length > 20) return true;
+  if (s.startsWith('http://') || s.startsWith('https://')) return true;
+  if (s.length > 64 && /^(\/9j\/|iVBORw0|R0lGOD|UklGR)/.test(s)) return true;
+  return false;
+}
+
+function pickBestImageField(incoming: any, existing: any): string {
+  if (isRealImagePayload(incoming)) return incoming.trim();
+  if (isRealImagePayload(existing)) return existing.trim();
+  if (typeof incoming === 'string' && incoming.trim() && !incoming.trim().startsWith('[')) {
+    return incoming.trim();
+  }
+  if (typeof existing === 'string' && existing.trim() && !existing.trim().startsWith('[')) {
+    return existing.trim();
+  }
+  return '';
+}
+
+function findSiblingImageByOrderNumber(
+  ordersMap: Map<string, any> | undefined,
+  orderNumber: any,
+  field: 'item_image_url' | 'delivery_photo_url'
+): string {
+  if (!ordersMap) return '';
+  const num = Number(orderNumber) || 0;
+  if (!num) return '';
+  for (const ord of ordersMap.values()) {
+    if (Number(ord?.order_number) === num && isRealImagePayload(ord?.[field])) {
+      return ord[field].trim();
+    }
+  }
+  return '';
 }
 
 // Double confirmation background sync worker
@@ -331,6 +405,10 @@ const OrderSchema = new mongoose.Schema({
   payment_changed_at: String,
   rider_delivered: Boolean,
   delivery_confirmation_pending: Boolean,
+  customer_satisfaction: String,
+  customer_satisfaction_note: String,
+  customer_satisfaction_at: String,
+  customer_satisfaction_by: String,
   notes: String,
   delivery_date: { type: String, index: true },
   order_date: { type: String, index: true },
@@ -456,47 +534,135 @@ async function tryConnectFirestore() {
     const raw = fs.readFileSync(configPath, 'utf-8');
     const config = JSON.parse(raw);
     const { initializeApp, getApps } = await import('firebase/app');
-    const { getFirestore, initializeFirestore, collection, onSnapshot, doc, setDoc, deleteDoc, setLogLevel } = await import('firebase/firestore');
+    const {
+      getFirestore,
+      initializeFirestore,
+      collection,
+      onSnapshot,
+      doc,
+      getDoc,
+      getDocFromServer,
+      setDoc,
+      deleteDoc,
+      setLogLevel
+    } = await import('firebase/firestore');
     setLogLevel('silent'); // Prevent RESOURCE_EXHAUSTED logs from spamming
 
     const app = getApps().length > 0 ? getApps()[0] : initializeApp(config, 'backend-server');
     try {
       firestoreDb = initializeFirestore(app, { experimentalForceLongPolling: true }, config.firestoreDatabaseId || undefined);
-    } catch (err) {
+    } catch {
       firestoreDb = getFirestore(app, config.firestoreDatabaseId || undefined);
     }
+
+    // Validate real server connection per Firebase integration guidelines
+    try {
+      await getDocFromServer(doc(firestoreDb, 'system_settings', 'health_check'));
+    } catch (connErr: any) {
+      if (String(connErr?.message || '').includes('the client is offline')) {
+        console.warn('[Firestore Server Bridge] Client offline notice:', connErr.message);
+      }
+    }
+
     isFirestoreConnected = true;
     console.log(`✅ [Firestore Server Bridge] Connected to database: ${config.firestoreDatabaseId || 'default'}`);
+
+    // Wire WhatsApp Cloud Session + Live Leader Lease into 'broomies-v2' Firestore
+    setWhatsAppCloudHooks({
+      saveSession: async (payload: any) => {
+        if (!firestoreDb) return;
+        await setDoc(doc(firestoreDb, 'system_settings', 'wa_cloud_session'), payload);
+      },
+      loadSession: async () => {
+        if (!firestoreDb) return null;
+        const snap = await getDoc(doc(firestoreDb, 'system_settings', 'wa_cloud_session'));
+        return snap.exists() ? snap.data() : null;
+      },
+      clearSession: async () => {
+        if (!firestoreDb) return;
+        await deleteDoc(doc(firestoreDb, 'system_settings', 'wa_cloud_session'));
+        await deleteDoc(doc(firestoreDb, 'system_settings', 'wa_live_leader'));
+      },
+      saveLeader: async (payload: any) => {
+        if (!firestoreDb) return;
+        await setDoc(doc(firestoreDb, 'system_settings', 'wa_live_leader'), payload);
+      },
+      loadLeader: async () => {
+        if (!firestoreDb) return null;
+        const snap = await getDoc(doc(firestoreDb, 'system_settings', 'wa_live_leader'));
+        return snap.exists() ? snap.data() : null;
+      }
+    });
+
+    // Real-time listener for deletion tombstones (prevents resurrection of deleted orders)
+    onSnapshot(collection(firestoreDb, 'deleted_orders'), (snapshot) => {
+      const delCache = cache['deleted_orders'];
+      const ordersCache = cache['orders'];
+      let purged = 0;
+      snapshot.docChanges().forEach((change) => {
+        const id = change.doc.id;
+        if (change.type !== 'removed') {
+          const tomb = { ...change.doc.data(), id };
+          delCache.map.set(id, tomb);
+          if (ordersCache.map.has(id)) {
+            ordersCache.map.delete(id);
+            broadcastMutation({ collection: 'orders', action: 'delete', id, data: tomb });
+            purged++;
+          }
+        }
+      });
+      if (purged > 0) {
+        ordersCache.version += 1;
+        ordersCache.lastUpdated = Date.now();
+        persistToDisk();
+      }
+    }, () => {});
 
     // Real-time listener for orders on high-speed server connection
     onSnapshot(collection(firestoreDb, 'orders'), (snapshot) => {
       const c = cache['orders'];
+      const delCache = cache['deleted_orders'];
       let changesCount = 0;
       snapshot.docChanges().forEach((change) => {
         const id = change.doc.id;
         if (change.type === 'removed') {
-          c.map.delete(id);
-          broadcastMutation({ collection: 'orders', action: 'delete', id });
-          changesCount++;
+          if (c.map.has(id)) {
+            c.map.delete(id);
+            broadcastMutation({ collection: 'orders', action: 'delete', id });
+            changesCount++;
+          }
         } else {
+          // Do not resurrect orders that are marked deleted in tombstones
+          const tomb: any = delCache.map.get(id);
           const item: any = { ...change.doc.data(), id };
+          const incomingTime = new Date(item.updated_at || item.created_at || 0).getTime();
+          if (tomb && Number(tomb.deleted_at || 0) > incomingTime) {
+            return;
+          }
+
           const existing: any = c.map.get(id);
           if (existing) {
             const existingTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
-            const incomingTime = new Date(item.updated_at || item.created_at || 0).getTime();
-            // Stale protection: if RAM has newer data, ignore stale Firestore snapshot
             if (existingTime > incomingTime) {
               return;
             }
-            // Delivered protection: do not revert delivered order to pending unless explicitly cancelled
             if (existing.status === 'delivered' && item.status !== 'delivered' && item.status !== 'cancelled') {
               return;
             }
           }
-          c.map.set(id, item);
+          const merged = existing
+            ? {
+                ...existing,
+                ...item,
+                id,
+                item_image_url: pickBestImageField(item.item_image_url, existing.item_image_url),
+                delivery_photo_url: pickBestImageField(item.delivery_photo_url, existing.delivery_photo_url)
+              }
+            : item;
+          c.map.set(id, merged);
           changesCount++;
           if (change.type === 'modified' || (change.type === 'added' && c.isReady)) {
-            broadcastMutation({ collection: 'orders', action: 'update', id, data: item });
+            broadcastMutation({ collection: 'orders', action: 'update', id, data: merged });
           }
         }
       });
@@ -553,6 +719,7 @@ async function tryConnectFirestore() {
       const c = cache['system_settings'];
       snapshot.docChanges().forEach((change) => {
         const id = change.doc.id;
+        if (id === 'wa_cloud_session' || id === 'wa_live_leader' || id === 'health_check') return;
         if (change.type === 'removed') {
           c.map.delete(id);
           broadcastMutation({ collection: 'system_settings', action: 'delete', id });
@@ -564,6 +731,46 @@ async function tryConnectFirestore() {
       });
       c.isReady = true;
       c.lastUpdated = Date.now();
+      persistToDisk();
+    }, () => {});
+
+    // Real-time listener for synced WhatsApp Outbox & Dispatch Logs
+    onSnapshot(collection(firestoreDb, 'whatsapp_pending_queue'), (snapshot) => {
+      const c = cache['whatsapp_pending_queue'];
+      let hasNewItems = false;
+      snapshot.docChanges().forEach((change) => {
+        const id = change.doc.id;
+        if (change.type === 'removed') {
+          c.map.delete(id);
+          broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'delete', id });
+        } else {
+          const item = { ...change.doc.data(), id };
+          c.map.set(id, item);
+          broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'set', id, data: item });
+          hasNewItems = true;
+        }
+      });
+      c.isReady = true;
+      persistToDisk();
+      if (hasNewItems && isHoldingLiveSocket() && !isFlushingWhatsAppQueue) {
+        processPendingWhatsAppQueue().catch(() => {});
+      }
+    }, () => {});
+
+    onSnapshot(collection(firestoreDb, 'whatsapp_logs'), (snapshot) => {
+      const c = cache['whatsapp_logs'];
+      snapshot.docChanges().forEach((change) => {
+        const id = change.doc.id;
+        if (change.type === 'removed') {
+          c.map.delete(id);
+          broadcastMutation({ collection: 'whatsapp_logs', action: 'delete', id });
+        } else {
+          const item = { ...change.doc.data(), id };
+          c.map.set(id, item);
+          broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id, data: item });
+        }
+      });
+      c.isReady = true;
       persistToDisk();
     }, () => {});
 
@@ -667,19 +874,68 @@ export async function syncMutationToRTDB(
   }
 }
 
-// Periodic lightweight background sync from live RTDB
+// ETag-optimized + tombstone-aware background sync from live RTDB (downloads 0 bytes when unchanged)
+let lastOrdersRtdbETag: string | null = null;
+
 setTimeout(() => {
   async function periodicSyncRTDB() {
     try {
-      const res = await fetch(`${RTDB_BASE}/orders.json`).catch(() => null);
-      if (res && res.ok) {
+      // 1. Sync deletion tombstones first so deleted orders stay deleted across servers
+      const delRes = await fetch(`${RTDB_BASE}/deleted_orders.json`).catch(() => null);
+      if (delRes && delRes.ok) {
+        const delData = await delRes.json().catch(() => null);
+        if (delData && typeof delData === 'object') {
+          const delCache = cache['deleted_orders'];
+          const ordersCache = cache['orders'];
+          let delChanges = 0;
+          for (const [delId, tomb] of Object.entries(delData as Record<string, any>)) {
+            if (!tomb || !delId) continue;
+            delCache.map.set(delId, tomb);
+            if (ordersCache.map.has(delId)) {
+              const ord = ordersCache.map.get(delId);
+              const ordTime = new Date(ord?.updated_at || ord?.created_at || 0).getTime();
+              if (Number(tomb.deleted_at || 0) >= ordTime) {
+                ordersCache.map.delete(delId);
+                broadcastMutation({ collection: 'orders', action: 'delete', id: delId, data: tomb });
+                delChanges++;
+              }
+            }
+          }
+          if (delChanges > 0) {
+            ordersCache.version += 1;
+            ordersCache.lastUpdated = Date.now();
+            persistToDisk();
+          }
+        }
+      }
+
+      // 2. Fetch orders with Firebase ETag so unchanged polls return 304 instantly
+      const headers: Record<string, string> = { 'X-Firebase-ETag': 'true' };
+      if (lastOrdersRtdbETag) {
+        headers['If-None-Match'] = lastOrdersRtdbETag;
+      }
+      const res = await fetch(`${RTDB_BASE}/orders.json`, { headers }).catch(() => null);
+      if (res && res.status === 200) {
+        const nextEtag = res.headers.get('ETag');
+        if (nextEtag) lastOrdersRtdbETag = nextEtag;
+
         const data = await res.json();
         if (data && typeof data === 'object') {
           const c = cache['orders'];
+          const delCache = cache['deleted_orders'];
           if (c) {
             let changes = 0;
+            const rtdbIds = new Set<string>();
             for (const [id, ord] of Object.entries(data as Record<string, any>)) {
               if (!ord || !id) continue;
+              rtdbIds.add(id);
+
+              const tomb: any = delCache.map.get(id);
+              const incomingTime = new Date(ord.updated_at || ord.created_at || 0).getTime();
+              if (tomb && Number(tomb.deleted_at || 0) > incomingTime) {
+                continue;
+              }
+
               const existing = c.map.get(id);
               if (!existing) {
                 const added = { ...ord, id };
@@ -688,18 +944,39 @@ setTimeout(() => {
                 changes++;
               } else {
                 const existingTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
-                const incomingTime = new Date(ord.updated_at || ord.created_at || 0).getTime();
                 if (
                   incomingTime > existingTime ||
                   (ord.status === 'delivered' && existing.status !== 'delivered')
                 ) {
-                  const merged = { ...existing, ...ord, id };
+                  const merged = {
+                    ...existing,
+                    ...ord,
+                    id,
+                    item_image_url: pickBestImageField(ord.item_image_url, existing.item_image_url),
+                    delivery_photo_url: pickBestImageField(ord.delivery_photo_url, existing.delivery_photo_url)
+                  };
                   c.map.set(id, merged);
                   broadcastMutation({ collection: 'orders', action: 'update', id, data: merged });
                   changes++;
                 }
               }
             }
+
+            // Reconcile deletions made directly on another peer if RTDB returned full dataset
+            if (rtdbIds.size > 100) {
+              const now = Date.now();
+              for (const [localId, localOrd] of c.map.entries()) {
+                if (!rtdbIds.has(localId)) {
+                  const modTime = new Date(localOrd.updated_at || localOrd.created_at || 0).getTime();
+                  if (now - modTime > 20000) {
+                    c.map.delete(localId);
+                    broadcastMutation({ collection: 'orders', action: 'delete', id: localId, data: { order_number: localOrd.order_number } });
+                    changes++;
+                  }
+                }
+              }
+            }
+
             if (changes > 0) {
               c.version += 1;
               c.lastUpdated = Date.now();
@@ -711,10 +988,10 @@ setTimeout(() => {
     } catch (err: any) {
       console.warn('[RTDB Poller] Notice:', err.message);
     }
-    setTimeout(periodicSyncRTDB, 30000);
+    setTimeout(periodicSyncRTDB, 20000);
   }
   periodicSyncRTDB();
-}, 10000);
+}, 8000);
 
 // --- API ROUTER ---
 const APP_VERSION = Date.now();
@@ -909,6 +1186,18 @@ function enqueueWhatsAppMessage(params: {
 
   queueMap?.set(queueId, queueItem);
 
+  // Sync queued item across Firestore, RTDB, and SSE so every device sees live Outbox
+  syncMutationToRTDB('whatsapp_pending_queue', 'set', queueId, queueItem).catch(() => {});
+  backgroundSyncQueue.push({
+    collection: 'whatsapp_pending_queue',
+    action: 'set',
+    id: queueId,
+    data: queueItem,
+    timestamp: Date.now(),
+    retries: 0
+  });
+  broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'set', id: queueId, data: queueItem });
+
   // Also log into whatsapp_logs with 'queued' status
   const logId = `walog-q-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   const logEntry = {
@@ -925,6 +1214,17 @@ function enqueueWhatsAppMessage(params: {
     direct_url: params.directWebUrl
   };
   cache['whatsapp_logs']?.map.set(logId, logEntry);
+  syncMutationToRTDB('whatsapp_logs', 'set', logId, logEntry).catch(() => {});
+  backgroundSyncQueue.push({
+    collection: 'whatsapp_logs',
+    action: 'set',
+    id: logId,
+    data: logEntry,
+    timestamp: Date.now(),
+    retries: 0
+  });
+  broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry });
+  processBackgroundSyncQueue().catch(() => {});
 
   persistToDisk();
   console.log(`📦 [WhatsApp Outbox] Queued ${msgType} message for Order #${ordNum || 'Custom'} (${recipientPhone}). Total pending: ${queueMap?.size || 0}`);
@@ -943,8 +1243,8 @@ async function processPendingWhatsAppQueue(): Promise<{
   const queueMap = cache['whatsapp_pending_queue']?.map;
   const currentCount = queueMap?.size || 0;
 
-  if (!engine.connected || !engine.phoneNumber) {
-    console.log('[WhatsApp Outbox] Cannot flush: WhatsApp is not connected.');
+  if (!isHoldingLiveSocket()) {
+    console.log('[WhatsApp Outbox] Local node does not hold live socket.');
     return { processedCount: 0, successCount: 0, failedCount: 0, remainingCount: currentCount };
   }
 
@@ -970,12 +1270,11 @@ async function processPendingWhatsAppQueue(): Promise<{
     console.log(`🚀 [WhatsApp Outbox] Auto-dispatching ${items.length} pending messages via connected phone ${engine.phoneNumber}...`);
 
     for (const item of items) {
-      // Re-check live connection before sending each message
-      const liveState = getEngineState();
-      if (!liveState.connected || !liveState.phoneNumber) {
+      if (!isHoldingLiveSocket()) {
         console.warn('⚠️ [WhatsApp Outbox] Connection lost during queue processing. Halting flush until reconnected.');
         break;
       }
+      const liveState = getEngineState();
 
       processed++;
       const sendRes = await sendWhatsAppEngineMessage(item.recipientPhone, item.message);
@@ -983,6 +1282,9 @@ async function processPendingWhatsAppQueue(): Promise<{
       if (sendRes.success) {
         successCount++;
         queueMap.delete(item.id);
+        syncMutationToRTDB('whatsapp_pending_queue', 'delete', item.id).catch(() => {});
+        backgroundSyncQueue.push({ collection: 'whatsapp_pending_queue', action: 'delete', id: item.id, timestamp: Date.now(), retries: 0 });
+        broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'delete', id: item.id });
 
         const logId = `walog-sent-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
         const logEntry = {
@@ -999,6 +1301,23 @@ async function processPendingWhatsAppQueue(): Promise<{
           direct_url: item.directWebUrl
         };
         cache['whatsapp_logs']?.map.set(logId, logEntry);
+        syncMutationToRTDB('whatsapp_logs', 'set', logId, logEntry).catch(() => {});
+        backgroundSyncQueue.push({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry, timestamp: Date.now(), retries: 0 });
+        broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry });
+
+        // Publish instant Cloud Dispatch ACK so any waiting Preview/Replica HTTP caller confirms delivery
+        fetch(`${RTDB_BASE}/whatsapp_dispatch_acks/${encodeURIComponent(item.id)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: item.id,
+            success: true,
+            sentVia: logEntry.sent_via,
+            logEntry,
+            timestamp: Date.now()
+          })
+        }).catch(() => {});
+
         console.log(`✅ [WhatsApp Outbox] Auto-sent Order #${item.orderNumber || ''} (${item.type}) to +${item.recipientPhone}`);
       } else {
         item.attempts = (item.attempts || 0) + 1;
@@ -1006,11 +1325,15 @@ async function processPendingWhatsAppQueue(): Promise<{
         item.lastError = sendRes.error;
         console.warn(`⚠️ [WhatsApp Outbox] Attempt ${item.attempts} failed for Order #${item.orderNumber}: ${sendRes.error}`);
 
-        if (item.attempts >= 4) {
+        if (item.attempts >= 4 || item.type === 'custom_test_instant') {
           failedCount++;
           queueMap.delete(item.id);
+          syncMutationToRTDB('whatsapp_pending_queue', 'delete', item.id).catch(() => {});
+          backgroundSyncQueue.push({ collection: 'whatsapp_pending_queue', action: 'delete', id: item.id, timestamp: Date.now(), retries: 0 });
+          broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'delete', id: item.id });
+
           const logId = `walog-fail-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-          cache['whatsapp_logs']?.map.set(logId, {
+          const failEntry = {
             id: logId,
             timestamp: new Date().toISOString(),
             recipient_phone: `+${item.recipientPhone}`,
@@ -1019,16 +1342,36 @@ async function processPendingWhatsAppQueue(): Promise<{
             order_id: item.orderId,
             type: item.type,
             status: 'failed',
-            error: `Max retries exceeded: ${sendRes.error}`,
+            error: `Dispatch failed: ${sendRes.error}`,
             message: item.message,
             direct_url: item.directWebUrl
-          });
+          };
+          cache['whatsapp_logs']?.map.set(logId, failEntry);
+          syncMutationToRTDB('whatsapp_logs', 'set', logId, failEntry).catch(() => {});
+          backgroundSyncQueue.push({ collection: 'whatsapp_logs', action: 'set', id: logId, data: failEntry, timestamp: Date.now(), retries: 0 });
+          broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: failEntry });
+
+          fetch(`${RTDB_BASE}/whatsapp_dispatch_acks/${encodeURIComponent(item.id)}.json`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              id: item.id,
+              success: false,
+              error: sendRes.error || 'Failed to deliver via socket',
+              timestamp: Date.now()
+            })
+          }).catch(() => {});
+        } else {
+          syncMutationToRTDB('whatsapp_pending_queue', 'set', item.id, item).catch(() => {});
         }
       }
 
+      processBackgroundSyncQueue().catch(() => {});
       persistToDisk();
-      // Anti-spam delay between queued messages (2.5 seconds)
-      await new Promise(r => setTimeout(r, 2500));
+      // Anti-spam delay between queued messages (300ms for instant relay, 2s for bulk batch)
+      if (items.length > 1) {
+        await new Promise(r => setTimeout(r, 1500));
+      }
     }
   } catch (err) {
     console.error('❌ [WhatsApp Outbox] Error while flushing queue:', err);
@@ -1041,7 +1384,7 @@ async function processPendingWhatsAppQueue(): Promise<{
   return { processedCount: processed, successCount, failedCount, remainingCount: remaining };
 }
 
-// Auto-register queue flush on WhatsApp connection
+// Auto-register queue flush on WhatsApp connection + periodic 10s outbox auto-retry
 registerOnConnectedListener(async (phone) => {
   console.log(`🎉 [WhatsApp Engine] Connected callback fired for +${phone}! Triggering pending Outbox auto-dispatch...`);
   setTimeout(() => {
@@ -1049,21 +1392,66 @@ registerOnConnectedListener(async (phone) => {
   }, 1500);
 });
 
+setInterval(() => {
+  if (isHoldingLiveSocket() && (cache['whatsapp_pending_queue']?.map.size || 0) > 0 && !isFlushingWhatsAppQueue) {
+    processPendingWhatsAppQueue().catch(() => {});
+  }
+}, 5000);
+
+// Fast 2-second lightweight RTDB outbox poller when holding live socket (picks up jobs submitted by other Cloud Run replicas or AI Studio Preview)
+let isPollingRtdbOutbox = false;
+setInterval(async () => {
+  if (!isHoldingLiveSocket() || isFlushingWhatsAppQueue || isPollingRtdbOutbox) return;
+  isPollingRtdbOutbox = true;
+  try {
+    const shallowRes = await fetch(`${RTDB_BASE}/whatsapp_pending_queue.json?shallow=true`);
+    if (!shallowRes.ok) return;
+    const keysObj = await shallowRes.json().catch(() => null);
+    if (!keysObj || typeof keysObj !== 'object' || Object.keys(keysObj).length === 0) return;
+
+    const fullRes = await fetch(`${RTDB_BASE}/whatsapp_pending_queue.json`);
+    if (!fullRes.ok) return;
+    const fullData = await fullRes.json().catch(() => null);
+    if (!fullData || typeof fullData !== 'object') return;
+
+    const qMap = cache['whatsapp_pending_queue']?.map;
+    let added = 0;
+    for (const [k, v] of Object.entries(fullData)) {
+      if (v && typeof v === 'object' && !qMap?.has(k)) {
+        qMap?.set(k, { ...(v as any), id: k });
+        added++;
+      }
+    }
+    if (added > 0 || (qMap?.size || 0) > 0) {
+      processPendingWhatsAppQueue().catch(() => {});
+    }
+  } catch {} finally {
+    isPollingRtdbOutbox = false;
+  }
+}, 2000);
+
 // 1. GET /api/whatsapp/status
 apiRouter.get('/whatsapp/status', async (req, res) => {
+  const isPeerProbe = req.headers['x-wa-peer-probe'] === '1' || req.query.peerProbe === '1';
+
+  // If this container isn't holding the live socket itself, sync with Live Peer / Cloud Leader!
+  if (!isPeerProbe && !isHoldingLiveSocket()) {
+    await syncPeerAndCloudState(req.query.force === '1').catch(() => {});
+  }
+
   const cfg = getWhatsAppConfig();
   const engine = getEngineState();
   const hasSaved = hasExistingSession();
   const isTrulyConnected = Boolean((engine.connected || engine.alreadyLinkedOnOtherDevice) && engine.phoneNumber);
   const pendingQueueCount = cache['whatsapp_pending_queue']?.map.size || 0;
 
-  // If saved session exists on disk but engine is idle/disconnected, auto-start it in background
-  if (hasSaved && !engine.connected && engine.sessionState === 'disconnected') {
+  // Only auto-start local engine if NOT mirroring a live peer and local creds exist
+  if (!isPeerProbe && hasSaved && !engine.connected && !engine.alreadyLinkedOnOtherDevice && engine.sessionState === 'disconnected') {
     startWhatsAppEngine(false).catch(() => {});
   }
 
-  // If live socket is connected and has pending messages in outbox, trigger background auto-flush!
-  if (engine.connected && !engine.alreadyLinkedOnOtherDevice && pendingQueueCount > 0 && !isFlushingWhatsAppQueue) {
+  // If live socket is connected locally and has pending messages in outbox, auto-flush!
+  if (isHoldingLiveSocket() && pendingQueueCount > 0 && !isFlushingWhatsAppQueue) {
     processPendingWhatsAppQueue().catch(() => {});
   }
 
@@ -1097,10 +1485,13 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
   res.json({
     success: true,
     ...cfg,
+    instanceId: getSelfInstanceId(),
+    isSocketHolder: isHoldingLiveSocket(),
+    activePeerUrl: getActivePeerUrl(),
     connected: isTrulyConnected,
     alreadyLinkedOnOtherDevice: Boolean(engine.alreadyLinkedOnOtherDevice),
     hasExistingSession: hasSaved,
-    cloudSynced: Boolean(engine.cloudSynced || hasSaved),
+    cloudSynced: Boolean(engine.cloudSynced || hasSaved || engine.alreadyLinkedOnOtherDevice),
     pendingQueueCount,
     isFlushingQueue: isFlushingWhatsAppQueue,
     inHouseEngine: {
@@ -1112,17 +1503,43 @@ apiRouter.get('/whatsapp/status', async (req, res) => {
       pairingCode: engine.pairingCode,
       qrExpiresAt: engine.qrExpiresAt,
       lastError: engine.lastError,
-      alreadyLinkedOnOtherDevice: Boolean(engine.alreadyLinkedOnOtherDevice)
+      alreadyLinkedOnOtherDevice: Boolean(engine.alreadyLinkedOnOtherDevice),
+      isSocketHolder: isHoldingLiveSocket(),
+      activePeerUrl: getActivePeerUrl()
     }
   });
 });
 
-// 1C. GET /api/whatsapp/queue - Get all pending messages waiting in Outbox
-apiRouter.get('/whatsapp/queue', (req, res) => {
+// 1C. GET /api/whatsapp/queue - Get all pending messages waiting in Outbox (merged with live peer if mirrored)
+apiRouter.get('/whatsapp/queue', async (req, res) => {
+  const isPeerProbe = req.headers['x-wa-peer-probe'] === '1';
   const queueMap = cache['whatsapp_pending_queue']?.map;
-  const items = queueMap ? Array.from(queueMap.values()).sort(
+  const merged = new Map<string, any>();
+  if (queueMap) {
+    for (const [k, v] of queueMap.entries()) merged.set(k, v);
+  }
+
+  const peerUrl = getActivePeerUrl();
+  if (!isPeerProbe && peerUrl && !isHoldingLiveSocket()) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2500);
+      const peerRes = await fetch(`${peerUrl}/api/whatsapp/queue`, {
+        headers: { 'x-wa-peer-probe': '1', 'x-wa-probe-instance': getSelfInstanceId() },
+        signal: controller.signal
+      }).finally(() => clearTimeout(timer));
+      if (peerRes.ok) {
+        const peerData: any = await peerRes.json();
+        for (const item of (peerData?.items || [])) {
+          if (item?.id) merged.set(item.id, item);
+        }
+      }
+    } catch {}
+  }
+
+  const items = Array.from(merged.values()).sort(
     (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-  ) : [];
+  );
   res.json({
     success: true,
     count: items.length,
@@ -1131,9 +1548,58 @@ apiRouter.get('/whatsapp/queue', (req, res) => {
   });
 });
 
-// 1D. POST /api/whatsapp/process-queue - Manually trigger immediate queue dispatch
+// 1D. POST /api/whatsapp/process-queue - Trigger immediate queue dispatch (relays to live peer if mirrored)
 apiRouter.post('/whatsapp/process-queue', async (req, res) => {
   try {
+    const peerUrl = getActivePeerUrl();
+    if (!isHoldingLiveSocket() && peerUrl && !req.headers['x-wa-relay-hop']) {
+      // Also flush any locally queued items directly through the live peer!
+      const localItems = Array.from(cache['whatsapp_pending_queue']?.map.values() || []);
+      let relayedSent = 0;
+      for (const item of localItems) {
+        try {
+          const r = await fetch(`${peerUrl}/api/whatsapp/send`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-wa-relay-hop': '1',
+              'x-wa-peer-probe': '1'
+            },
+            body: JSON.stringify({
+              phone: item.recipientPhone,
+              message: item.message,
+              orderId: item.orderId,
+              orderNumber: item.orderNumber,
+              customerName: item.customerName,
+              type: item.type,
+              strictAuto: true
+            })
+          });
+          const rData: any = await r.json().catch(() => ({}));
+          if (r.ok && rData.success && !rData.queued) {
+            relayedSent++;
+            cache['whatsapp_pending_queue']?.map.delete(item.id);
+            syncMutationToRTDB('whatsapp_pending_queue', 'delete', item.id).catch(() => {});
+          }
+        } catch {}
+      }
+      persistToDisk();
+
+      const peerFlush = await fetch(`${peerUrl}/api/whatsapp/process-queue`, {
+        method: 'POST',
+        headers: { 'x-wa-relay-hop': '1', 'x-wa-peer-probe': '1' }
+      }).then(r => r.json()).catch(() => ({ processedCount: 0, successCount: 0, remainingCount: 0 }));
+
+      const totalSent = relayedSent + (peerFlush.successCount || 0);
+      return res.json({
+        success: true,
+        processedCount: localItems.length + (peerFlush.processedCount || 0),
+        successCount: totalSent,
+        remainingCount: (cache['whatsapp_pending_queue']?.map.size || 0) + (peerFlush.remainingCount || 0),
+        message: `Processed & delivered ${totalSent} queued messages via live WhatsApp peer.`
+      });
+    }
+
     const result = await processPendingWhatsAppQueue();
     res.json({
       success: true,
@@ -1146,11 +1612,22 @@ apiRouter.post('/whatsapp/process-queue', async (req, res) => {
 });
 
 // 1E. POST /api/whatsapp/clear-queue - Clear pending outbox messages
-apiRouter.post('/whatsapp/clear-queue', (req, res) => {
+apiRouter.post('/whatsapp/clear-queue', async (req, res) => {
   const queueMap = cache['whatsapp_pending_queue']?.map;
   const count = queueMap?.size || 0;
   queueMap?.clear();
+  syncMutationToRTDB('whatsapp_pending_queue', 'clear').catch(() => {});
+  broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'clear' });
   persistToDisk();
+
+  const peerUrl = getActivePeerUrl();
+  if (peerUrl && !isHoldingLiveSocket() && !req.headers['x-wa-relay-hop']) {
+    fetch(`${peerUrl}/api/whatsapp/clear-queue`, {
+      method: 'POST',
+      headers: { 'x-wa-relay-hop': '1', 'x-wa-peer-probe': '1' }
+    }).catch(() => {});
+  }
+
   res.json({ success: true, message: `Cleared ${count} pending messages from Outbox.` });
 });
 
@@ -1467,12 +1944,17 @@ apiRouter.post('/whatsapp/config', (req, res) => {
   }
 });
 
-// 7. POST /api/whatsapp/send - Real send via in-house QR engine, gateway, or 1-click WhatsApp Web
+// 7. POST /api/whatsapp/send - Real send via local socket OR live peer relay, gateway, or Outbox
 apiRouter.post('/whatsapp/send', async (req, res) => {
   try {
     const { phone, message, orderId, orderNumber, customerName, type = 'custom', strictAuto = false } = req.body || {};
     if (!phone || !message) {
       return res.status(400).json({ success: false, error: 'Phone and message are required' });
+    }
+
+    const isRelayHop = req.headers['x-wa-relay-hop'] === '1';
+    if (!isRelayHop && !isHoldingLiveSocket()) {
+      await syncPeerAndCloudState().catch(() => {});
     }
 
     const cfg = getWhatsAppConfig();
@@ -1481,12 +1963,143 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
     const recipientPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
     const directWebUrl = `https://wa.me/${recipientPhone}?text=${encodeURIComponent(message)}`;
 
-    // Check if either in-house engine is connected OR an external gateway is configured
-    let isInHouseConnected = Boolean(engine.connected && engine.phoneNumber);
+    // Priority 0: If another live instance / Cloud Run replica holds the socket, relay via HTTP + Cloud Outbox Command Bus!
+    const peerUrl = getActivePeerUrl();
+    if (!isRelayHop && !isHoldingLiveSocket() && engine.alreadyLinkedOnOtherDevice) {
+      if (peerUrl) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 9000);
+          const relayRes = await fetch(`${peerUrl}/api/whatsapp/send`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-wa-relay-hop': '1',
+              'x-wa-peer-probe': '1',
+              'x-wa-probe-instance': getSelfInstanceId()
+            },
+            body: JSON.stringify({ phone, message, orderId, orderNumber, customerName, type, strictAuto }),
+            signal: controller.signal
+          }).finally(() => clearTimeout(timer));
+
+          const relayData: any = await relayRes.json().catch(() => null);
+          if (relayRes.ok && relayData?.success && !relayData?.queued) {
+            const logId = relayData.messageId || `walog-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+            const logEntry = relayData.log || {
+              id: logId,
+              timestamp: new Date().toISOString(),
+              recipient_phone: `+${recipientPhone}`,
+              customer_name: customerName || 'Customer',
+              order_number: Number(orderNumber) || undefined,
+              order_id: orderId || undefined,
+              type,
+              status: 'delivered',
+              message: String(message),
+              sent_via: `Official WhatsApp via Live Peer (${engine.phoneNumber || 'Linked Device'})`,
+              device_number: engine.phoneNumber || undefined,
+              direct_url: directWebUrl
+            };
+            cache['whatsapp_logs']?.map.set(logId, logEntry);
+            syncMutationToRTDB('whatsapp_logs', 'set', logId, logEntry).catch(() => {});
+            backgroundSyncQueue.push({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry, timestamp: Date.now(), retries: 0 });
+            broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry });
+            processBackgroundSyncQueue().catch(() => {});
+            persistToDisk();
+
+            return res.json({
+              ...relayData,
+              relayed: true,
+              sentVia: relayData.sentVia || `Official WhatsApp via Live Peer (${engine.phoneNumber})`
+            });
+          }
+        } catch (relayErr: any) {
+          console.warn('HTTP Peer relay fallback to Cloud Command Bus:', relayErr?.message || relayErr);
+        }
+      }
+
+      // Priority 0B: Multi-Replica Cloud Outbox Command Bus (reaches the true socket-holder across Cloud Run replicas & Preview!)
+      const relayJob = enqueueWhatsAppMessage({
+        phone: recipientPhone,
+        message: String(message),
+        orderNumber: Number(orderNumber) || undefined,
+        orderId: orderId || undefined,
+        customerName: customerName || 'Customer',
+        type: strictAuto ? 'custom_test_instant' : type,
+        directWebUrl
+      });
+
+      if (!strictAuto) {
+        return res.json({
+          success: true,
+          queued: true,
+          relayedViaCloudBus: true,
+          isLinked: true,
+          message: 'Dispatched via Cloud Socket Relay Outbox.',
+          directWebUrl,
+          queuedItem: relayJob
+        });
+      }
+
+      // Wait up to 7s for live Cloud socket-holder to ACK delivery
+      const deadline = Date.now() + 7000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 450));
+        try {
+          const ackRes = await fetch(`${RTDB_BASE}/whatsapp_dispatch_acks/${encodeURIComponent(relayJob.id)}.json`);
+          if (ackRes.ok) {
+            const ackData: any = await ackRes.json().catch(() => null);
+            if (ackData) {
+              cache['whatsapp_pending_queue']?.map.delete(relayJob.id);
+              fetch(`${RTDB_BASE}/whatsapp_dispatch_acks/${encodeURIComponent(relayJob.id)}.json`, { method: 'DELETE' }).catch(() => {});
+              if (ackData.success) {
+                if (ackData.logEntry?.id) {
+                  cache['whatsapp_logs']?.map.set(ackData.logEntry.id, ackData.logEntry);
+                }
+                persistToDisk();
+                return res.json({
+                  success: true,
+                  queued: false,
+                  relayed: true,
+                  autoConnected: true,
+                  sentVia: ackData.sentVia || `Cloud Socket Relay (${engine.phoneNumber})`,
+                  messageId: ackData.logEntry?.id || relayJob.id,
+                  log: ackData.logEntry
+                });
+              } else {
+                return res.status(400).json({
+                  success: false,
+                  queued: false,
+                  error: ackData.error || 'Remote WhatsApp socket failed to send message.'
+                });
+              }
+            }
+          }
+        } catch {}
+      }
+
+      // No remote ACK in 7s: re-probe live leader truth (if remote died, clean temp test job & clear stale green badge!)
+      const stillMirrored = await syncPeerAndCloudState(true).catch(() => false);
+      if (!stillMirrored) {
+        cache['whatsapp_pending_queue']?.map.delete(relayJob.id);
+        syncMutationToRTDB('whatsapp_pending_queue', 'delete', relayJob.id).catch(() => {});
+        backgroundSyncQueue.push({ collection: 'whatsapp_pending_queue', action: 'delete', id: relayJob.id, timestamp: Date.now(), retries: 0 });
+        invalidateMirrorState();
+        engine = getEngineState();
+      } else {
+        return res.status(504).json({
+          success: false,
+          queued: false,
+          error: 'Host WhatsApp container did not respond within 7s. Message remains in Outbox; click Refresh to verify host connection.'
+        });
+      }
+    }
+
+    // Check if either local in-house socket is connected OR external gateway is configured
+    let isInHouseConnected = Boolean(isHoldingLiveSocket() && engine.phoneNumber);
     const isGatewayConfigured = Boolean(cfg.connected && cfg.gatewayType && cfg.gatewayType !== 'none' && cfg.gatewayType !== 'in_house_qr');
 
-    // Always try restoring & reconnecting saved session before falling back to Outbox
-    if (!isInHouseConnected && !isGatewayConfigured) {
+    // Only attempt local reconnect if NOT mirrored to a live peer and valid registered creds exist
+    if (!isInHouseConnected && !isGatewayConfigured && !engine.alreadyLinkedOnOtherDevice) {
       try {
         let hasSaved = hasExistingSession();
         if (!hasSaved) {
@@ -1497,11 +2110,11 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
           const deadline = Date.now() + 4500;
           while (Date.now() < deadline) {
             engine = getEngineState();
-            if (engine.connected && engine.phoneNumber) break;
+            if (isHoldingLiveSocket() && engine.phoneNumber) break;
             await new Promise((r) => setTimeout(r, 250));
           }
           engine = getEngineState();
-          isInHouseConnected = Boolean(engine.connected && engine.phoneNumber);
+          isInHouseConnected = Boolean(isHoldingLiveSocket() && engine.phoneNumber);
         }
       } catch {}
     }
@@ -1550,7 +2163,6 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
       } else {
         sendError = engineRes.error || 'Failed to dispatch via official WhatsApp socket';
         if (!strictAuto) {
-          // Enqueue to Outbox so it auto-retries as soon as connection heals
           enqueueWhatsAppMessage({
             phone: recipientPhone,
             message: String(message),
@@ -1675,6 +2287,10 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
     };
 
     cache['whatsapp_logs']?.map.set(logId, logEntry);
+    syncMutationToRTDB('whatsapp_logs', 'set', logId, logEntry).catch(() => {});
+    backgroundSyncQueue.push({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry, timestamp: Date.now(), retries: 0 });
+    broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry });
+    processBackgroundSyncQueue().catch(() => {});
     persistToDisk();
 
     if (!realDeliverySuccess) {
@@ -1712,10 +2328,34 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
   }
 });
 
-// 8. GET /api/whatsapp/logs
-apiRouter.get('/whatsapp/logs', (req, res) => {
+// 8. GET /api/whatsapp/logs (merged with live peer if mirrored)
+apiRouter.get('/whatsapp/logs', async (req, res) => {
   try {
-    const logs = Array.from(cache['whatsapp_logs']?.map.values() || [])
+    const isPeerProbe = req.headers['x-wa-peer-probe'] === '1';
+    const merged = new Map<string, any>();
+    for (const [k, v] of (cache['whatsapp_logs']?.map.entries() || [])) {
+      merged.set(k, v);
+    }
+
+    const peerUrl = getActivePeerUrl();
+    if (!isPeerProbe && peerUrl && !isHoldingLiveSocket()) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        const peerRes = await fetch(`${peerUrl}/api/whatsapp/logs`, {
+          headers: { 'x-wa-peer-probe': '1', 'x-wa-probe-instance': getSelfInstanceId() },
+          signal: controller.signal
+        }).finally(() => clearTimeout(timer));
+        if (peerRes.ok) {
+          const peerData: any = await peerRes.json();
+          for (const l of (peerData?.logs || [])) {
+            if (l?.id) merged.set(l.id, l);
+          }
+        }
+      } catch {}
+    }
+
+    const logs = Array.from(merged.values())
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, 100);
     res.json({ success: true, logs });
@@ -1728,14 +2368,77 @@ apiRouter.get('/whatsapp/logs', (req, res) => {
 apiRouter.post('/whatsapp/clear-logs', (req, res) => {
   try {
     cache['whatsapp_logs']?.map.clear();
+    syncMutationToRTDB('whatsapp_logs', 'clear').catch(() => {});
+    broadcastMutation({ collection: 'whatsapp_logs', action: 'clear' });
     persistToDisk();
+
+    const peerUrl = getActivePeerUrl();
+    if (peerUrl && !isHoldingLiveSocket() && !req.headers['x-wa-relay-hop']) {
+      fetch(`${peerUrl}/api/whatsapp/clear-logs`, {
+        method: 'POST',
+        headers: { 'x-wa-relay-hop': '1', 'x-wa-peer-probe': '1' }
+      }).catch(() => {});
+    }
+
     res.json({ success: true, message: 'Logs cleared' });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
   }
 });
 
-// GET /api/:collection - Instant RAM retrieval (< 1ms)
+// GET /api/orders/:id/image/:field - Fast binary image proxy so GET /api/orders?slim=true stays <3MB instead of 110MB!
+apiRouter.get('/orders/:id/image/:field', (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const field: 'delivery_photo_url' | 'item_image_url' =
+      req.params.field === 'delivery' ? 'delivery_photo_url' : 'item_image_url';
+    const ordersMap = cache['orders']?.map;
+    const ord = ordersMap?.get(id);
+    let val = ord?.[field];
+    if (!isRealImagePayload(val) && ord?.order_number) {
+      val = findSiblingImageByOrderNumber(ordersMap, ord.order_number, field);
+    }
+    if (!val || typeof val !== 'string' || !isRealImagePayload(val)) {
+      return res.status(404).end();
+    }
+    const trimmed = val.trim();
+    if (trimmed.startsWith('data:')) {
+      const commaIdx = trimmed.indexOf(',');
+      if (commaIdx === -1) return res.status(404).end();
+      const meta = trimmed.slice(5, commaIdx);
+      const mime = meta.split(';')[0] || 'image/jpeg';
+      const buf = Buffer.from(trimmed.slice(commaIdx + 1), 'base64');
+      res.set('Content-Type', mime);
+      res.set('Cache-Control', 'public, max-age=86400');
+      res.set('Access-Control-Allow-Origin', '*');
+      res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+      return res.send(buf);
+    }
+    if (/^(\/9j\/|iVBORw0|R0lGOD|UklGR)/.test(trimmed)) {
+      const mime = trimmed.startsWith('iVBORw0')
+        ? 'image/png'
+        : trimmed.startsWith('R0lGOD')
+        ? 'image/gif'
+        : trimmed.startsWith('UklGR')
+        ? 'image/webp'
+        : 'image/jpeg';
+      const buf = Buffer.from(trimmed, 'base64');
+      res.set('Content-Type', mime);
+      res.set('Cache-Control', 'public, max-age=86400');
+      res.set('Access-Control-Allow-Origin', '*');
+      res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+      return res.send(buf);
+    }
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return res.redirect(302, trimmed);
+    }
+    return res.status(404).end();
+  } catch {
+    return res.status(404).end();
+  }
+});
+
+// GET /api/:collection - Instant RAM retrieval (< 1ms) with ?slim=true photo proxying
 apiRouter.get('/:collection', async (req, res) => {
   try {
     const collName = req.params.collection;
@@ -1755,19 +2458,78 @@ apiRouter.get('/:collection', async (req, res) => {
         } else {
           const tExisting = new Date(existing.updated_at || existing.created_at || 0).getTime();
           const tIncoming = new Date(ord.updated_at || ord.created_at || 0).getTime();
-          
+          const bestItemImg = pickBestImageField(ord.item_image_url, existing.item_image_url);
+          const bestDelivImg = pickBestImageField(ord.delivery_photo_url, existing.delivery_photo_url);
+
+          const mergeSat = (primary: any, secondary: any) => ({
+            ...(primary.customer_satisfaction !== undefined
+              ? {
+                  customer_satisfaction: primary.customer_satisfaction,
+                  customer_satisfaction_note: primary.customer_satisfaction_note ?? secondary.customer_satisfaction_note,
+                  customer_satisfaction_at: primary.customer_satisfaction_at ?? secondary.customer_satisfaction_at,
+                  customer_satisfaction_by: primary.customer_satisfaction_by ?? secondary.customer_satisfaction_by
+                }
+              : secondary.customer_satisfaction !== undefined
+              ? {
+                  customer_satisfaction: secondary.customer_satisfaction,
+                  customer_satisfaction_note: secondary.customer_satisfaction_note,
+                  customer_satisfaction_at: secondary.customer_satisfaction_at,
+                  customer_satisfaction_by: secondary.customer_satisfaction_by
+                }
+              : {})
+          });
+
           if (ord.status === 'delivered' && existing.status !== 'delivered') {
             const isConfPending = ord.delivery_confirmation_pending !== undefined ? Boolean(ord.delivery_confirmation_pending) : (existing.delivery_confirmation_pending !== undefined ? Boolean(existing.delivery_confirmation_pending) : false);
-            orderMap.set(num, { ...existing, ...ord, status: 'delivered', rider_delivered: true, delivery_confirmation_pending: isConfPending });
+            orderMap.set(num, {
+              ...existing,
+              ...ord,
+              ...mergeSat(ord, existing),
+              item_image_url: bestItemImg,
+              delivery_photo_url: bestDelivImg,
+              status: 'delivered',
+              rider_delivered: true,
+              delivery_confirmation_pending: isConfPending
+            });
           } else if (existing.status === 'delivered' && ord.status !== 'delivered') {
             if (ord.status === 'cancelled') {
-              orderMap.set(num, { ...existing, ...ord, status: 'cancelled' });
+              orderMap.set(num, {
+                ...existing,
+                ...ord,
+                ...mergeSat(ord, existing),
+                item_image_url: bestItemImg,
+                delivery_photo_url: bestDelivImg,
+                status: 'cancelled'
+              });
             } else {
               const isConfPending = ord.delivery_confirmation_pending !== undefined ? Boolean(ord.delivery_confirmation_pending) : (existing.delivery_confirmation_pending !== undefined ? Boolean(existing.delivery_confirmation_pending) : false);
-              orderMap.set(num, { ...ord, ...existing, status: 'delivered', rider_delivered: true, delivery_confirmation_pending: isConfPending });
+              orderMap.set(num, {
+                ...ord,
+                ...existing,
+                ...mergeSat(existing, ord),
+                item_image_url: bestItemImg,
+                delivery_photo_url: bestDelivImg,
+                status: 'delivered',
+                rider_delivered: true,
+                delivery_confirmation_pending: isConfPending
+              });
             }
           } else if (tIncoming >= tExisting) {
-            orderMap.set(num, ord);
+            orderMap.set(num, {
+              ...existing,
+              ...ord,
+              ...mergeSat(ord, existing),
+              item_image_url: bestItemImg,
+              delivery_photo_url: bestDelivImg
+            });
+          } else {
+            orderMap.set(num, {
+              ...ord,
+              ...existing,
+              ...mergeSat(existing, ord),
+              item_image_url: bestItemImg,
+              delivery_photo_url: bestDelivImg
+            });
           }
         }
       }
@@ -1790,6 +2552,43 @@ apiRouter.get('/:collection', async (req, res) => {
         if (!isNaN(lim) && lim > 0) {
           data = data.slice(0, lim);
         }
+      }
+
+      if (req.query.slim === 'true') {
+        data = data.map((o: any) => {
+          const isBigBase64 = (v: any) =>
+            typeof v === 'string' &&
+            ((v.startsWith('data:') && v.length > 400) || (v.length > 400 && /^(\/9j\/|iVBORw0|R0lGOD|UklGR)/.test(v)));
+          const hasBigItemImg = isBigBase64(o.item_image_url);
+          const hasBigDelivImg = isBigBase64(o.delivery_photo_url);
+          const cleanProxyOrPlaceholder = (v: any, field: 'item_image_url' | 'delivery_photo_url') => {
+            if (typeof v !== 'string') return undefined;
+            const t = v.trim();
+            if (!t || t.startsWith('[') || t.startsWith('/api/orders/')) {
+              const recovered = findSiblingImageByOrderNumber(c.map, o.order_number, field);
+              if (recovered) {
+                return isBigBase64(recovered)
+                  ? `/api/orders/${o.id}/image/${field === 'delivery_photo_url' ? 'delivery' : 'item'}`
+                  : recovered;
+              }
+              return '';
+            }
+            return undefined;
+          };
+          const itemOverride = hasBigItemImg
+            ? `/api/orders/${o.id}/image/item`
+            : cleanProxyOrPlaceholder(o.item_image_url, 'item_image_url');
+          const delivOverride = hasBigDelivImg
+            ? `/api/orders/${o.id}/image/delivery`
+            : cleanProxyOrPlaceholder(o.delivery_photo_url, 'delivery_photo_url');
+
+          if (itemOverride === undefined && delivOverride === undefined) return o;
+          return {
+            ...o,
+            ...(itemOverride !== undefined ? { item_image_url: itemOverride } : {}),
+            ...(delivOverride !== undefined ? { delivery_photo_url: delivOverride } : {})
+          };
+        });
       }
     }
 
@@ -1849,6 +2648,24 @@ apiRouter.post('/:collection/:id', async (req, res) => {
       if (!clean.updated_at) {
         clean.updated_at = new Date().toISOString();
       }
+      if (collName === 'orders') {
+        const prevDoc = c.map.get(id);
+        const orderNum = clean.order_number || prevDoc?.order_number;
+        const restoreImg = (incomingVal: any, prevVal: any, field: 'item_image_url' | 'delivery_photo_url') => {
+          if (isRealImagePayload(incomingVal)) return incomingVal.trim();
+          if (typeof incomingVal === 'string' && (incomingVal.startsWith('/api/orders/') || incomingVal.startsWith('['))) {
+            return isRealImagePayload(prevVal) ? prevVal : (findSiblingImageByOrderNumber(c.map, orderNum, field) || prevVal || '');
+          }
+          if (incomingVal === undefined && isRealImagePayload(prevVal)) {
+            return prevVal;
+          }
+          return incomingVal ?? '';
+        };
+        clean.item_image_url = restoreImg(clean.item_image_url, prevDoc?.item_image_url, 'item_image_url');
+        clean.delivery_photo_url = restoreImg(clean.delivery_photo_url, prevDoc?.delivery_photo_url, 'delivery_photo_url');
+        // Clear any old deletion tombstone if this exact ID is re-created
+        cache['deleted_orders']?.map.delete(id);
+      }
       if (clean.status === 'delivered') {
         if (clean.delivery_confirmation_pending === undefined) {
           clean.delivery_confirmation_pending = false;
@@ -1869,7 +2686,13 @@ apiRouter.post('/:collection/:id', async (req, res) => {
         if (num > 0) {
           for (const [otherId, ord] of c.map.entries()) {
             if (otherId !== id && Number(ord.order_number) === num) {
-              const synced = { ...ord, ...clean, id: otherId };
+              const synced = {
+                ...ord,
+                ...clean,
+                id: otherId,
+                item_image_url: pickBestImageField(clean.item_image_url, ord.item_image_url),
+                delivery_photo_url: pickBestImageField(clean.delivery_photo_url, ord.delivery_photo_url)
+              };
               c.map.set(otherId, synced);
             }
           }
@@ -1895,7 +2718,7 @@ apiRouter.post('/:collection/:id', async (req, res) => {
     // Sync directly to Live Firebase Realtime Database
     syncMutationToRTDB(collName, 'set', id, payloadToBroadcast).catch(() => {});
 
-    // Enqueue double-confirmation write to MongoDB (non-blocking)
+    // Enqueue double-confirmation write to MongoDB & Firestore (non-blocking)
     backgroundSyncQueue.push({
       collection: collName,
       action: 'set',
@@ -1935,6 +2758,21 @@ apiRouter.put('/:collection/:id', async (req, res) => {
       const clean = { ...data };
       delete clean._id;
       delete clean.__v;
+      if (collName === 'orders') {
+        const orderNum = clean.order_number || existing?.order_number;
+        const restoreImg = (incomingVal: any, prevVal: any, field: 'item_image_url' | 'delivery_photo_url') => {
+          if (incomingVal === undefined) return prevVal;
+          if (isRealImagePayload(incomingVal)) return incomingVal.trim();
+          if (typeof incomingVal === 'string' && (incomingVal.startsWith('/api/orders/') || incomingVal.startsWith('['))) {
+            return isRealImagePayload(prevVal) ? prevVal : (findSiblingImageByOrderNumber(c.map, orderNum, field) || prevVal || '');
+          }
+          return incomingVal;
+        };
+        const resolvedItem = restoreImg(clean.item_image_url, existing?.item_image_url, 'item_image_url');
+        if (resolvedItem !== undefined) clean.item_image_url = resolvedItem;
+        const resolvedDeliv = restoreImg(clean.delivery_photo_url, existing?.delivery_photo_url, 'delivery_photo_url');
+        if (resolvedDeliv !== undefined) clean.delivery_photo_url = resolvedDeliv;
+      }
       const merged = { ...existing, ...clean, id };
       if (!merged.updated_at) {
         merged.updated_at = new Date().toISOString();
@@ -1961,7 +2799,13 @@ apiRouter.put('/:collection/:id', async (req, res) => {
         if (num > 0) {
           for (const [otherId, ord] of c.map.entries()) {
             if (otherId !== id && Number(ord.order_number) === num) {
-              const synced = { ...ord, ...merged, id: otherId };
+              const synced = {
+                ...ord,
+                ...merged,
+                id: otherId,
+                item_image_url: pickBestImageField(merged.item_image_url, ord.item_image_url),
+                delivery_photo_url: pickBestImageField(merged.delivery_photo_url, ord.delivery_photo_url)
+              };
               c.map.set(otherId, synced);
             }
           }
@@ -1987,7 +2831,7 @@ apiRouter.put('/:collection/:id', async (req, res) => {
     // Sync directly to Live Firebase Realtime Database
     syncMutationToRTDB(collName, 'update', id, payloadToBroadcast).catch(() => {});
 
-    // Enqueue double-confirmation write to MongoDB (non-blocking)
+    // Enqueue double-confirmation write to MongoDB & Firestore (non-blocking)
     backgroundSyncQueue.push({
       collection: collName,
       action: 'update',
@@ -2047,32 +2891,55 @@ apiRouter.delete('/:collection/:id', async (req, res) => {
 
     const id = String(req.params.id);
     const existing = c.map.get(id);
-    c.map.delete(id);
+    const idsToDelete = new Set<string>([id]);
+    const targetNum = Number(existing?.order_number) || 0;
+
+    if (collName === 'orders' && targetNum > 0) {
+      for (const [otherId, ord] of c.map.entries()) {
+        if (Number(ord?.order_number) === targetNum) {
+          idsToDelete.add(otherId);
+        }
+      }
+    }
+
+    for (const delId of idsToDelete) {
+      c.map.delete(delId);
+      if (collName === 'orders') {
+        const tomb = { id: delId, order_number: targetNum || undefined, deleted_at: Date.now() };
+        cache['deleted_orders']?.map.set(delId, tomb);
+        syncMutationToRTDB('deleted_orders', 'set', delId, tomb).catch(() => {});
+        backgroundSyncQueue.push({
+          collection: 'deleted_orders',
+          action: 'set',
+          id: delId,
+          data: tomb,
+          timestamp: Date.now(),
+          retries: 0
+        });
+      }
+      appendWAL({ collection: collName, action: 'delete', id: delId });
+      broadcastMutation({
+        collection: collName,
+        action: 'delete',
+        id: delId,
+        data: targetNum ? { order_number: targetNum } : undefined
+      });
+      syncMutationToRTDB(collName, 'delete', delId, existing).catch(() => {});
+      backgroundSyncQueue.push({
+        collection: collName,
+        action: 'delete',
+        id: delId,
+        timestamp: Date.now(),
+        retries: 0
+      });
+    }
+
     c.version += 1;
     c.lastUpdated = Date.now();
-
     persistToDisk();
-    appendWAL({ collection: collName, action: 'delete', id });
-
-    broadcastMutation({
-      collection: collName,
-      action: 'delete',
-      id
-    });
-
-    // Sync directly to Live Firebase Realtime Database
-    syncMutationToRTDB(collName, 'delete', id, existing).catch(() => {});
-
-    backgroundSyncQueue.push({
-      collection: collName,
-      action: 'delete',
-      id,
-      timestamp: Date.now(),
-      retries: 0
-    });
     processBackgroundSyncQueue().catch(() => {});
 
-    res.json({ success: true, engine: 'broomies_realtime_db' });
+    res.json({ success: true, deletedIds: Array.from(idsToDelete), engine: 'broomies_realtime_db' });
   } catch (error: any) {
     res.status(500).json({ error: error.message || String(error) });
   }

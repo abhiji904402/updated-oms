@@ -57,11 +57,11 @@ export const WhatsAppAutomationPage: React.FC = () => {
   const { orders, showNotification, checkWhatsAppStatus } = useOMS();
   const [activeTab, setActiveTab] = useState<HubTab>('qr_link');
 
-  // Connection & Pairing State
+  // Connection & Pairing State (verified live from server on mount — never trusts stale localStorage)
   const [status, setStatus] = useState<any>({
-    connected: true,
-    sessionState: 'connected',
-    phoneNumber: '+919910759790',
+    connected: false,
+    sessionState: 'checking',
+    phoneNumber: '',
     userName: 'Broomies Bakery'
   });
   const [qrCode, setQrCode] = useState<string | null>(null);
@@ -135,7 +135,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
     if (showSpinner) setIsRefreshing(true);
     try {
       const [statusRes, queueRes, logsRes, cfgRes] = await Promise.all([
-        fetch('/api/whatsapp/status'),
+        fetch(showSpinner ? '/api/whatsapp/status?force=1' : '/api/whatsapp/status'),
         fetch('/api/whatsapp/queue'),
         fetch('/api/whatsapp/logs'),
         fetch('/api/whatsapp/config')
@@ -146,6 +146,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
         setStatus(data);
         if (data.qrCode) setQrCode(data.qrCode);
         if (data.pairingCode) setPairingCode(data.pairingCode);
+        checkWhatsAppStatus();
       }
       if (queueRes.ok) {
         const qData = await queueRes.json();
@@ -191,7 +192,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
     } catch {} finally {
       if (showSpinner) setIsRefreshing(false);
     }
-  }, []);
+  }, [checkWhatsAppStatus]);
 
   useEffect(() => {
     fetchAllData();
@@ -695,12 +696,14 @@ export const WhatsAppAutomationPage: React.FC = () => {
                       </span>
                       {status.alreadyLinkedOnOtherDevice && (
                         <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-indigo-950/90 text-indigo-300 border border-indigo-500/40">
-                          Synced Across Pre-Deploy &amp; Post-Deploy
+                          Synced Live Across Preview &amp; Production
                         </span>
                       )}
                     </div>
                     <p className="text-xs text-slate-300 mt-1">
-                      Your phone is connected. Background automated order messages will deliver directly through this WhatsApp account.
+                      {status.alreadyLinkedOnOtherDevice
+                        ? 'Your WhatsApp session is live 24/7 on your deployed server and synced here automatically. All automated & test messages send live without logging you out.'
+                        : 'Your phone is connected. Background automated order messages will deliver directly through this WhatsApp account.'}
                     </p>
                   </div>
                 </div>
@@ -750,7 +753,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
                     {status.userName || 'Broomies Bakery'}
                   </div>
                   <span className="text-xs text-slate-400 block">
-                    Direct Socket Connection
+                    {status.alreadyLinkedOnOtherDevice ? '24/7 Multi-Device Cloud Sync' : 'Direct Socket Connection'}
                   </span>
                 </div>
 
@@ -760,10 +763,10 @@ export const WhatsAppAutomationPage: React.FC = () => {
                   </span>
                   <div className="text-lg font-black text-emerald-400 flex items-center gap-1.5">
                     <Zap className="w-4 h-4" />
-                    <span>Multi-Device Socket</span>
+                    <span>{status.alreadyLinkedOnOtherDevice ? 'Live Peer Relay' : 'Multi-Device Socket'}</span>
                   </div>
                   <span className="text-xs text-slate-400 block">
-                    Zero Subscription Costs (100% Free)
+                    {status.alreadyLinkedOnOtherDevice ? 'Synced Across All Devices (0 Logouts)' : 'Zero Subscription Costs (100% Free)'}
                   </span>
                 </div>
               </div>

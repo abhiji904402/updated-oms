@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useOMS } from '../lib/store';
 import { Order } from '../types';
 import { matchesOutlet, formatOutletDisplayName } from '../lib/outletUtils';
-import { formatTo12Hour } from '../lib/timeUtils';
+import { formatTo12Hour, playRiderDeliveredChime } from '../lib/timeUtils';
 import {
   CheckCircle,
   Clock,
@@ -74,25 +74,7 @@ export const ConfirmDeliveryModal: React.FC<ConfirmDeliveryModalProps> = React.m
     if (audioPlayedRef.current.has(currentOrder.id)) return;
 
     audioPlayedRef.current.add(currentOrder.id);
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        const ctx = new AudioCtx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(587.33, ctx.currentTime); // D5
-        osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12); // A5
-        gain.gain.setValueAtTime(0.15, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.45);
-      }
-    } catch {
-      // Audio playback fails gracefully if user hasn't interacted yet
-    }
+    playRiderDeliveredChime();
   }, [currentOrder]);
 
   // 30-Minute Live Countdown Timer for the active order

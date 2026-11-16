@@ -20,11 +20,94 @@ import {
   Clock,
   Ban,
   DollarSign,
-  Cake
+  Cake,
+  ThumbsUp,
+  MessageSquareWarning,
+  ImageOff
 } from 'lucide-react';
 import { getDeliveryTimeInfo, formatTo12Hour } from '../lib/timeUtils';
 import { matchesOutlet, formatOutletDisplayName } from '../lib/outletUtils';
 import { getDeliveredByDisplayName } from '../lib/orderLogic';
+
+const getValidImageUrl = (val?: string | null): string => {
+  if (!val || typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.startsWith('[')) return '';
+  return trimmed;
+};
+
+const ReportOrderImage: React.FC<{
+  order: Order;
+  onPreview: (order: Order) => void;
+}> = ({ order, onPreview }) => {
+  const itemSrc = getValidImageUrl(order.item_image_url);
+  const deliverySrc = getValidImageUrl(order.delivery_photo_url);
+  const sources = React.useMemo(() => {
+    const list: string[] = [];
+    if (itemSrc) list.push(itemSrc);
+    if (deliverySrc && deliverySrc !== itemSrc) list.push(deliverySrc);
+    return list;
+  }, [itemSrc, deliverySrc]);
+
+  const [sourceIdx, setSourceIdx] = React.useState(0);
+  const [failedAll, setFailedAll] = React.useState(false);
+
+  React.useEffect(() => {
+    setSourceIdx(0);
+    setFailedAll(false);
+  }, [itemSrc, deliverySrc]);
+
+  if (sources.length === 0) {
+    return <span className="text-slate-500 text-xs italic">—</span>;
+  }
+
+  const currentSrc = sources[sourceIdx];
+
+  if (failedAll || !currentSrc) {
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          setSourceIdx(0);
+          setFailedAll(false);
+        }}
+        title="Image failed to load — click to retry"
+        className="w-11 h-11 rounded-lg border border-slate-700 bg-slate-900/90 hover:border-purple-500/60 mx-auto flex items-center justify-center text-slate-400 hover:text-purple-300 transition cursor-pointer"
+      >
+        <ImageOff className="w-4 h-4" />
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onPreview(order)}
+      title="Click to enlarge photo"
+      className="relative group mx-auto block cursor-pointer"
+    >
+      <img
+        src={currentSrc}
+        alt={`Cake #${order.order_number}`}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="w-11 h-11 rounded-lg object-cover border border-indigo-800/80 group-hover:border-purple-400 bg-slate-900 transition"
+        onError={() => {
+          if (sourceIdx + 1 < sources.length) {
+            setSourceIdx((i) => i + 1);
+          } else {
+            setFailedAll(true);
+          }
+        }}
+      />
+      {sources.length > 1 && (
+        <span className="absolute -bottom-1 -right-1 px-1 rounded bg-purple-600 text-[9px] font-black text-white leading-tight">
+          {sources.length}
+        </span>
+      )}
+    </button>
+  );
+};
 
 export const AnalyticsPage = React.memo(() => {
   const { orders = [], outletLocations = [], session } = useOMS();
@@ -61,6 +144,10 @@ export const AnalyticsPage = React.memo(() => {
   const [selectedOutletFilter, setSelectedOutletFilter] = useState<string>(
     isOutletUser ? assignedOutlet : 'ALL'
   );
+  const [selectedSatisfactionFilter, setSelectedSatisfactionFilter] = useState<
+    'ALL' | 'satisfied' | 'changes_requested' | 'pending'
+  >('ALL');
+  const [previewOrder, setPreviewOrder] = useState<Order | null>(null);
 
   React.useEffect(() => {
     if (isOutletUser && assignedOutlet) {
@@ -68,7 +155,11 @@ export const AnalyticsPage = React.memo(() => {
     }
   }, [isOutletUser, assignedOutlet]);
 
-  const activeFiltersCount = (selectedDate ? 1 : 0) + (selectedOutletFilter !== 'ALL' ? 1 : 0) + (searchTerm ? 1 : 0);
+  const activeFiltersCount =
+    (selectedDate ? 1 : 0) +
+    (selectedOutletFilter !== 'ALL' ? 1 : 0) +
+    (selectedSatisfactionFilter !== 'ALL' ? 1 : 0) +
+    (searchTerm ? 1 : 0);
 
   // Format date helper (DD-MM-YYYY)
   const formatDateDisp = (dateStr: string) => {
@@ -91,6 +182,16 @@ export const AnalyticsPage = React.memo(() => {
       if (selectedOutletFilter !== 'ALL' && !matchesOutlet(o.outlet, selectedOutletFilter)) {
         return false;
       }
+      // Cake Satisfaction filter match
+      if (selectedSatisfactionFilter === 'satisfied' && o.customer_satisfaction !== 'satisfied') {
+        return false;
+      }
+      if (selectedSatisfactionFilter === 'changes_requested' && o.customer_satisfaction !== 'changes_requested') {
+        return false;
+      }
+      if (selectedSatisfactionFilter === 'pending' && o.customer_satisfaction) {
+        return false;
+      }
       // Search term match
       if (searchTerm.trim()) {
         const term = searchTerm.toLowerCase();
@@ -100,13 +201,28 @@ export const AnalyticsPage = React.memo(() => {
         const matchesCust = (o.customer_name || '').toLowerCase().includes(term);
         const matchesPhone = (o.mobile_number || '').toLowerCase().includes(term);
         const matchesCake = (o.name_on_cake || '').toLowerCase().includes(term);
-        if (!matchesNum && !matchesOutlet && !matchesItem && !matchesCust && !matchesPhone && !matchesCake) {
+        const matchesSatNote = (o.customer_satisfaction_note || '').toLowerCase().includes(term);
+        if (!matchesNum && !matchesOutlet && !matchesItem && !matchesCust && !matchesPhone && !matchesCake && !matchesSatNote) {
           return false;
         }
       }
       return true;
     });
-  }, [safeOrders, selectedDate, selectedOutletFilter, searchTerm]);
+  }, [safeOrders, selectedDate, selectedOutletFilter, selectedSatisfactionFilter, searchTerm]);
+
+  const satisfactionCounts = useMemo(() => {
+    let satisfied = 0;
+    let changesRequested = 0;
+    filteredOrders.forEach((o) => {
+      if (o.customer_satisfaction === 'satisfied') satisfied++;
+      else if (o.customer_satisfaction === 'changes_requested') changesRequested++;
+    });
+    return { satisfied, changesRequested };
+  }, [filteredOrders]);
+
+  React.useEffect(() => {
+    setCurrentPage(1);
+  }, [searchTerm, selectedDate, selectedOutletFilter, selectedSatisfactionFilter]);
 
   // Overall statistics
   const totalOrdersCount = filteredOrders.length;
@@ -389,11 +505,32 @@ export const AnalyticsPage = React.memo(() => {
             </button>
           </div>
         )}
+
+        {/* Active Filter Pill (Cake Satisfaction) */}
+        {selectedSatisfactionFilter !== 'ALL' && (
+          <div className="flex items-center gap-2 bg-[#0d1226] border border-indigo-900/60 px-3.5 py-2 rounded-xl text-xs font-bold text-indigo-200 shadow-sm">
+            <span>
+              Feedback:{' '}
+              {selectedSatisfactionFilter === 'satisfied'
+                ? 'Satisfied'
+                : selectedSatisfactionFilter === 'changes_requested'
+                ? 'Wants Some Changes'
+                : 'Not Marked'}
+            </span>
+            <button
+              onClick={() => setSelectedSatisfactionFilter('ALL')}
+              className="text-slate-400 hover:text-white transition"
+              title="Clear feedback filter"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Expanded Filter Box */}
       {showFilters && (
-        <div className="bg-[#0b0e1b] border border-indigo-900/60 p-4 rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+        <div className="bg-[#0b0e1b] border border-indigo-900/60 p-4 rounded-xl grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
           <div>
             <label className="block text-slate-400 mb-1 font-semibold">Delivery Date</label>
             <input
@@ -421,11 +558,26 @@ export const AnalyticsPage = React.memo(() => {
             </select>
           </div>
 
+          <div>
+            <label className="block text-slate-400 mb-1 font-semibold">Cake Satisfaction</label>
+            <select
+              value={selectedSatisfactionFilter}
+              onChange={(e) => setSelectedSatisfactionFilter(e.target.value as any)}
+              className="w-full bg-[#12162a] border border-indigo-950 rounded-lg px-3 py-1.5 text-slate-100 focus:outline-none focus:border-purple-500"
+            >
+              <option value="ALL">All Feedback</option>
+              <option value="satisfied">✓ Satisfied</option>
+              <option value="changes_requested">⚠ Wants Some Changes</option>
+              <option value="pending">Not Marked Yet</option>
+            </select>
+          </div>
+
           <div className="flex items-end">
             <button
               onClick={() => {
                 setSelectedDate('');
                 setSelectedOutletFilter(isOutletUser ? assignedOutlet : 'ALL');
+                setSelectedSatisfactionFilter('ALL');
                 setSearchTerm('');
               }}
               className="w-full py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-lg transition"
@@ -783,16 +935,26 @@ export const AnalyticsPage = React.memo(() => {
 
       {/* ROW 3: All Orders Table Card */}
       <div className="bg-[#0b0e1b] border border-indigo-950 rounded-2xl p-5 space-y-4 shadow-xl">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-extrabold text-white">All Orders</h2>
             <p className="text-xs text-slate-400">
               {filteredOrders.length} records | Total: ₹{totalRevenue.toLocaleString('en-IN')}
             </p>
           </div>
-          <span className="px-3 py-1 rounded-full bg-indigo-950 border border-indigo-800 text-indigo-300 text-xs font-bold">
-            {filteredOrders.length} orders
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-3 py-1 rounded-full bg-emerald-950/90 border border-emerald-700/70 text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5">
+              <ThumbsUp className="w-3.5 h-3.5" />
+              <span>Satisfied: {satisfactionCounts.satisfied}</span>
+            </span>
+            <span className="px-3 py-1 rounded-full bg-amber-950/90 border border-amber-700/70 text-amber-300 text-xs font-bold inline-flex items-center gap-1.5">
+              <MessageSquareWarning className="w-3.5 h-3.5" />
+              <span>Wants Changes: {satisfactionCounts.changesRequested}</span>
+            </span>
+            <span className="px-3 py-1 rounded-full bg-indigo-950 border border-indigo-800 text-indigo-300 text-xs font-bold">
+              {filteredOrders.length} orders
+            </span>
+          </div>
         </div>
 
         <div className="overflow-x-auto rounded-xl border border-indigo-950/80">
@@ -802,11 +964,13 @@ export const AnalyticsPage = React.memo(() => {
                 <th className="py-3 px-3">#</th>
                 <th className="py-3 px-3">OUTLET</th>
                 <th className="py-3 px-3">CUSTOMER</th>
+                <th className="py-3 px-3 text-center">IMAGE</th>
                 <th className="py-3 px-3">ITEM & QTY</th>
                 <th className="py-3 px-3 text-pink-300">NAME / ICING ON CAKE</th>
                 <th className="py-3 px-3">AMOUNT</th>
                 <th className="py-3 px-3">PAYMENT</th>
                 <th className="py-3 px-3">STATUS</th>
+                <th className="py-3 px-3 text-emerald-300">CAKE SATISFACTION</th>
                 <th className="py-3 px-3">DEL. DATE</th>
                 <th className="py-3 px-3">EXP. TIME</th>
                 <th className="py-3 px-3">ACT. TIME</th>
@@ -819,7 +983,7 @@ export const AnalyticsPage = React.memo(() => {
             <tbody className="divide-y divide-indigo-950/60 text-xs">
               {filteredOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={15} className="py-8 text-center text-slate-500">
+                  <td colSpan={17} className="py-8 text-center text-slate-500">
                     No orders found matching criteria.
                   </td>
                 </tr>
@@ -841,6 +1005,10 @@ export const AnalyticsPage = React.memo(() => {
                       <td className="py-3 px-3 text-slate-200">
                         <div className="font-semibold">{ord.customer_name}</div>
                         <div className="text-[10px] text-slate-400">{ord.mobile_number}</div>
+                      </td>
+                      {/* CAKE IMAGE */}
+                      <td className="py-2 px-3 text-center">
+                        <ReportOrderImage order={ord} onPreview={setPreviewOrder} />
                       </td>
                       {/* ITEM & QTY */}
                       <td className="py-3 px-3 text-slate-200">
@@ -890,6 +1058,35 @@ export const AnalyticsPage = React.memo(() => {
                           <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/90 text-amber-300 border border-amber-800/80 uppercase">
                             {ord.status}
                           </span>
+                        )}
+                      </td>
+                      {/* CAKE SATISFACTION */}
+                      <td className="py-3 px-3">
+                        {ord.customer_satisfaction === 'satisfied' ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950/90 text-emerald-300 border border-emerald-700/80 whitespace-nowrap">
+                            <ThumbsUp className="w-3 h-3" />
+                            <span>Satisfied</span>
+                          </span>
+                        ) : ord.customer_satisfaction === 'changes_requested' ? (
+                          <div className="space-y-0.5">
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/90 text-amber-300 border border-amber-700/80 whitespace-nowrap"
+                              title={ord.customer_satisfaction_note || 'Wants Some Changes'}
+                            >
+                              <MessageSquareWarning className="w-3 h-3" />
+                              <span>Wants Changes</span>
+                            </span>
+                            {ord.customer_satisfaction_note && (
+                              <div
+                                className="text-[10px] text-amber-200/90 font-medium max-w-[160px] truncate"
+                                title={ord.customer_satisfaction_note}
+                              >
+                                {ord.customer_satisfaction_note}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-500 text-xs italic">—</span>
                         )}
                       </td>
                       {/* DEL. DATE */}
@@ -982,6 +1179,61 @@ export const AnalyticsPage = React.memo(() => {
           </div>
         )}
       </div>
+
+      {/* Photo Preview Lightbox Modal */}
+      {previewOrder && (
+        <div
+          onClick={() => setPreviewOrder(null)}
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#0e111d] border border-purple-500/40 rounded-2xl p-4 max-w-lg w-full shadow-2xl space-y-3"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-indigo-950">
+              <span className="text-xs font-extrabold text-white">
+                Order #{previewOrder.order_number} — {previewOrder.item_type}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewOrder(null)}
+                className="p-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3 max-h-[75vh] overflow-y-auto">
+              {getValidImageUrl(previewOrder.item_image_url) && (
+                <div className="space-y-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-purple-300">
+                    Cake / Reference Photo
+                  </span>
+                  <img
+                    src={getValidImageUrl(previewOrder.item_image_url)}
+                    alt={`Cake #${previewOrder.order_number}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-[60vh] object-contain rounded-xl bg-black"
+                  />
+                </div>
+              )}
+              {getValidImageUrl(previewOrder.delivery_photo_url) &&
+                getValidImageUrl(previewOrder.delivery_photo_url) !== getValidImageUrl(previewOrder.item_image_url) && (
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
+                      Delivery Proof Photo
+                    </span>
+                    <img
+                      src={getValidImageUrl(previewOrder.delivery_photo_url)}
+                      alt={`Delivery #${previewOrder.order_number}`}
+                      referrerPolicy="no-referrer"
+                      className="w-full max-h-[60vh] object-contain rounded-xl bg-black"
+                    />
+                  </div>
+                )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 });

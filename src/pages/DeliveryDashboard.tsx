@@ -19,7 +19,9 @@ import {
   Eye,
   UserCheck,
   RefreshCw,
-  Check
+  Check,
+  ThumbsUp,
+  MessageSquareWarning
 } from 'lucide-react';
 import {
   getCountdownInfo,
@@ -40,6 +42,144 @@ interface DeliveryDashboardProps {
 }
 
 const OUTLETS: OutletName[] = ['Sector 31', 'Sector 35', 'Sector 42', 'Sector 88'];
+
+const CakeFeedbackBar: React.FC<{
+  order: Order;
+  actorName: string;
+  onUpdate: (id: string, updates: Partial<Order>) => void;
+  onNotify: (msg: string) => void;
+}> = ({ order, actorName, onUpdate, onNotify }) => {
+  const [noteInput, setNoteInput] = useState(order.customer_satisfaction_note || '');
+  useEffect(() => {
+    setNoteInput(order.customer_satisfaction_note || '');
+  }, [order.customer_satisfaction_note]);
+
+  const markStatus = (status: 'satisfied' | 'changes_requested') => {
+    const nowIso = new Date().toISOString();
+    if (status === 'satisfied') {
+      if (order.customer_satisfaction === 'satisfied') {
+        onUpdate(order.id, {
+          customer_satisfaction: null,
+          customer_satisfaction_note: '',
+          customer_satisfaction_at: null,
+          customer_satisfaction_by: null
+        });
+        return;
+      }
+      onUpdate(order.id, {
+        customer_satisfaction: 'satisfied',
+        customer_satisfaction_note: '',
+        customer_satisfaction_at: nowIso,
+        customer_satisfaction_by: actorName
+      });
+      setNoteInput('');
+      onNotify(`✅ Order #${order.order_number} marked: Customer Satisfied`);
+      return;
+    }
+    if (order.customer_satisfaction !== 'changes_requested') {
+      onUpdate(order.id, {
+        customer_satisfaction: 'changes_requested',
+        customer_satisfaction_note: noteInput.trim(),
+        customer_satisfaction_at: nowIso,
+        customer_satisfaction_by: actorName
+      });
+      onNotify(`⚠️ Order #${order.order_number} marked: Wants Some Changes`);
+    }
+  };
+
+  const saveNote = () => {
+    onUpdate(order.id, {
+      customer_satisfaction: 'changes_requested',
+      customer_satisfaction_note: noteInput.trim(),
+      customer_satisfaction_at: new Date().toISOString(),
+      customer_satisfaction_by: actorName
+    });
+    onNotify(`📝 Saved change note for Order #${order.order_number}`);
+  };
+
+  return (
+    <div className="bg-[#0b0918] border border-indigo-950 rounded-xl p-2.5 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+          Customer Cake Photo Feedback:
+        </span>
+        {order.customer_satisfaction && (
+          <button
+            type="button"
+            onClick={() => {
+              setNoteInput('');
+              onUpdate(order.id, {
+                customer_satisfaction: null,
+                customer_satisfaction_note: '',
+                customer_satisfaction_at: null,
+                customer_satisfaction_by: null
+              });
+            }}
+            className="text-[10px] font-bold text-slate-400 hover:text-white cursor-pointer"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={() => markStatus('satisfied')}
+          className={`py-1.5 px-2.5 rounded-lg text-[11px] font-black border inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            order.customer_satisfaction === 'satisfied'
+              ? 'bg-emerald-600 text-white border-emerald-400'
+              : 'bg-[#0b231d] hover:bg-emerald-950 text-emerald-300 border-emerald-500/40'
+          }`}
+        >
+          <ThumbsUp className="w-3.5 h-3.5 shrink-0" />
+          <span>{order.customer_satisfaction === 'satisfied' ? '✓ Satisfied' : 'Satisfied'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => markStatus('changes_requested')}
+          className={`py-1.5 px-2.5 rounded-lg text-[11px] font-black border inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            order.customer_satisfaction === 'changes_requested'
+              ? 'bg-amber-500 text-slate-950 border-amber-300'
+              : 'bg-[#2a1a0d] hover:bg-amber-950 text-amber-300 border-amber-500/40'
+          }`}
+        >
+          <MessageSquareWarning className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">
+            {order.customer_satisfaction === 'changes_requested' ? '⚠ Wants Changes' : 'Wants Some Changes'}
+          </span>
+        </button>
+      </div>
+      {order.customer_satisfaction === 'changes_requested' && (
+        <div className="flex items-center gap-1.5">
+          <input
+            type="text"
+            value={noteInput}
+            onChange={(e) => setNoteInput(e.target.value)}
+            onBlur={() => {
+              if (noteInput.trim() !== (order.customer_satisfaction_note || '')) saveNote();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                saveNote();
+              }
+            }}
+            placeholder="What changes did customer ask for?"
+            className="flex-1 min-w-0 bg-[#120f26] border border-amber-500/50 rounded-lg px-2.5 py-1 text-[11px] text-amber-100 placeholder-amber-200/40 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={saveNote}
+            className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-black cursor-pointer shrink-0"
+          >
+            Save
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
   onViewOrder,
@@ -813,6 +953,14 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
                       </div>
                     )}
 
+                    {/* Customer Cake Photo Feedback */}
+                    <CakeFeedbackBar
+                      order={order}
+                      actorName={selectedRider || session?.name || 'Rider'}
+                      onUpdate={updateOrder}
+                      onNotify={showNotification}
+                    />
+
                     {/* Card Row 5: Bottom Action Buttons matching Screenshot */}
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-1">
                       <button
@@ -927,6 +1075,13 @@ export const DeliveryDashboard: React.FC<DeliveryDashboardProps> = ({
                         </span>
                       </div>
                     )}
+
+                    <CakeFeedbackBar
+                      order={order}
+                      actorName={selectedRider || session?.name || 'Rider'}
+                      onUpdate={updateOrder}
+                      onNotify={showNotification}
+                    />
                   </div>
                 );
               })}

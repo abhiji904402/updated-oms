@@ -536,29 +536,97 @@ export function exportOrdersToCSV(orders: Order[], filenamePrefix = 'Broomies_De
   URL.revokeObjectURL(url);
 }
 
-export function playRiderDeliveredChime() {
-  try {
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
+let sharedAudioCtx: AudioContext | null = null;
 
-    const notes = [587.33, 880]; // D5 -> A5 crisp pleasant chime
-    notes.forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
-      gain.gain.setValueAtTime(0.18, now + idx * 0.14);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.35);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + idx * 0.14);
-      osc.stop(now + idx * 0.14 + 0.36);
+function getSharedAudioContext(): AudioContext | null {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx();
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function triggerWarmBellNote(
+  ctx: AudioContext,
+  freq: number,
+  startTime: number,
+  duration: number,
+  volume: number
+) {
+  // Fundamental warm sine wave
+  const fundamental = ctx.createOscillator();
+  const fundamentalGain = ctx.createGain();
+  fundamental.type = 'sine';
+  fundamental.frequency.setValueAtTime(freq, startTime);
+
+  fundamentalGain.gain.setValueAtTime(0.0001, startTime);
+  fundamentalGain.gain.linearRampToValueAtTime(volume, startTime + 0.015);
+  fundamentalGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+
+  fundamental.connect(fundamentalGain);
+  fundamentalGain.connect(ctx.destination);
+  fundamental.start(startTime);
+  fundamental.stop(startTime + duration + 0.02);
+
+  // Soft octave shimmer harmonic for pleasant acoustic bell tone
+  const shimmer = ctx.createOscillator();
+  const shimmerGain = ctx.createGain();
+  shimmer.type = 'sine';
+  shimmer.frequency.setValueAtTime(freq * 2, startTime);
+
+  shimmerGain.gain.setValueAtTime(0.0001, startTime);
+  shimmerGain.gain.linearRampToValueAtTime(volume * 0.18, startTime + 0.01);
+  shimmerGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration * 0.55);
+
+  shimmer.connect(shimmerGain);
+  shimmerGain.connect(ctx.destination);
+  shimmer.start(startTime);
+  shimmer.stop(startTime + duration * 0.6);
+}
+
+export function playRiderDeliveredChime() {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return;
+
+  try {
+    const now = ctx.currentTime;
+    // Soft ascending C major 9th crystal chime: C5 -> E5 -> G5 -> D6
+    const notes = [
+      { freq: 523.25, delay: 0, duration: 0.42, volume: 0.12 },
+      { freq: 659.25, delay: 0.09, duration: 0.45, volume: 0.13 },
+      { freq: 783.99, delay: 0.18, duration: 0.5, volume: 0.13 },
+      { freq: 1174.66, delay: 0.28, duration: 0.65, volume: 0.09 }
+    ];
+
+    notes.forEach((n) => {
+      triggerWarmBellNote(ctx, n.freq, now + n.delay, n.duration, n.volume);
     });
   } catch {}
 }
 
+export function playGentleReminderChime() {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return;
 
+  try {
+    const now = ctx.currentTime;
+    // Warm marimba-like pleasant two-step chime: F5 -> A5 -> C6
+    const notes = [
+      { freq: 698.46, delay: 0, duration: 0.48, volume: 0.14 },
+      { freq: 880.0, delay: 0.14, duration: 0.52, volume: 0.14 },
+      { freq: 1046.5, delay: 0.28, duration: 0.72, volume: 0.12 }
+    ];
 
-
+    notes.forEach((n) => {
+      triggerWarmBellNote(ctx, n.freq, now + n.delay, n.duration, n.volume);
+    });
+  } catch {}
+}

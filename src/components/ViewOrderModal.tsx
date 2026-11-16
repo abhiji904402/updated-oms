@@ -20,7 +20,10 @@ import {
   UserCheck,
   Copy,
   Check,
-  Cake
+  Cake,
+  ThumbsUp,
+  MessageSquareWarning,
+  ImageOff
 } from 'lucide-react';
 import { getDeliveryTimeInfo, formatTo12Hour } from '../lib/timeUtils';
 import { getDeliveredByDisplayName } from '../lib/orderLogic';
@@ -40,8 +43,17 @@ export const ViewOrderModal: React.FC<ViewOrderModalProps> = ({
   onEdit,
   onPrintThermal
 }) => {
-  const { updateOrderStatus } = useOMS();
+  const { updateOrderStatus, updateOrder, session, showNotification } = useOMS();
   const [copiedType, setCopiedType] = React.useState<'phone' | 'address' | null>(null);
+  const [changesNote, setChangesNote] = React.useState('');
+  const [itemImgError, setItemImgError] = React.useState(false);
+  const [deliveryImgError, setDeliveryImgError] = React.useState(false);
+
+  React.useEffect(() => {
+    setChangesNote(order?.customer_satisfaction_note || '');
+    setItemImgError(false);
+    setDeliveryImgError(false);
+  }, [order?.id, order?.customer_satisfaction_note, order?.item_image_url, order?.delivery_photo_url]);
 
   if (!isOpen || !order) return null;
 
@@ -487,26 +499,171 @@ The Broomies Team`;
                   )}
                 </div>
 
-                {order.delivery_photo_url && (
+                {order.item_image_url && !order.item_image_url.startsWith('[') && (
+                  <div className="pt-2 border-t border-slate-800/60">
+                    <span className="text-slate-400 text-[10px] uppercase block mb-1">
+                      Cake Reference Photo:
+                    </span>
+                    <div className="rounded-xl overflow-hidden border border-purple-500/40 h-36 bg-black/50 flex items-center justify-center relative">
+                      {!itemImgError ? (
+                        <img
+                          src={order.item_image_url}
+                          alt="Cake Reference"
+                          referrerPolicy="no-referrer"
+                          onError={() => setItemImgError(true)}
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <div className="flex flex-col items-center gap-1 text-slate-400 text-[11px]">
+                          <ImageOff className="w-5 h-5" />
+                          <button
+                            type="button"
+                            onClick={() => setItemImgError(false)}
+                            className="text-purple-300 underline font-bold cursor-pointer"
+                          >
+                            Retry Image
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') && (
                   <div className="pt-2 border-t border-slate-800/60">
                     <span className="text-slate-400 text-[10px] uppercase block mb-1">
                       Delivery Proof Photo:
                     </span>
-                    <div className="rounded-xl overflow-hidden border border-emerald-500/50 h-32 relative">
-                      <img
-                        src={order.delivery_photo_url}
-                        alt="Delivery Proof"
-                        className="w-full h-full object-cover"
-                      />
-                      <div className="absolute top-2 right-2 bg-emerald-500 text-slate-950 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                        Verified
-                      </div>
+                    <div className="rounded-xl overflow-hidden border border-emerald-500/50 h-32 bg-black/50 flex items-center justify-center relative">
+                      {!deliveryImgError ? (
+                        <img
+                          src={order.delivery_photo_url}
+                          alt="Delivery Proof"
+                          referrerPolicy="no-referrer"
+                          onError={() => setDeliveryImgError(true)}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex flex-col items-center gap-1 text-slate-400 text-[11px]">
+                          <ImageOff className="w-5 h-5" />
+                          <button
+                            type="button"
+                            onClick={() => setDeliveryImgError(false)}
+                            className="text-emerald-300 underline font-bold cursor-pointer"
+                          >
+                            Retry Image
+                          </button>
+                        </div>
+                      )}
+                      {!deliveryImgError && (
+                        <div className="absolute top-2 right-2 bg-emerald-500 text-slate-950 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                          Verified
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
               </div>
             </div>
 
+          </div>
+
+          {/* Customer Cake Photo Satisfaction Section */}
+          <div className="p-4 rounded-2xl bg-[#090b16] border border-indigo-950 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                Customer Cake Photo Satisfaction
+              </div>
+              {order.customer_satisfaction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChangesNote('');
+                    updateOrder(order.id, {
+                      customer_satisfaction: null,
+                      customer_satisfaction_note: '',
+                      customer_satisfaction_at: null,
+                      customer_satisfaction_by: null
+                    });
+                  }}
+                  className="text-[11px] font-bold text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  updateOrder(order.id, {
+                    customer_satisfaction: 'satisfied',
+                    customer_satisfaction_note: '',
+                    customer_satisfaction_at: new Date().toISOString(),
+                    customer_satisfaction_by: session?.name || 'Staff'
+                  });
+                  setChangesNote('');
+                  showNotification(`✅ Order #${order.order_number} marked: Customer Satisfied`);
+                }}
+                className={`py-2 px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-2 transition cursor-pointer ${
+                  order.customer_satisfaction === 'satisfied'
+                    ? 'bg-emerald-600 text-white border-emerald-400'
+                    : 'bg-emerald-950/50 hover:bg-emerald-950 text-emerald-300 border-emerald-500/40'
+                }`}
+              >
+                <ThumbsUp className="w-4 h-4" />
+                <span>{order.customer_satisfaction === 'satisfied' ? '✓ Satisfied with Cake' : 'Satisfied'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  updateOrder(order.id, {
+                    customer_satisfaction: 'changes_requested',
+                    customer_satisfaction_note: changesNote.trim(),
+                    customer_satisfaction_at: new Date().toISOString(),
+                    customer_satisfaction_by: session?.name || 'Staff'
+                  });
+                  showNotification(`⚠️ Order #${order.order_number} marked: Wants Some Changes`);
+                }}
+                className={`py-2 px-3 rounded-xl text-xs font-black border flex items-center justify-center gap-2 transition cursor-pointer ${
+                  order.customer_satisfaction === 'changes_requested'
+                    ? 'bg-amber-500 text-slate-950 border-amber-300'
+                    : 'bg-amber-950/50 hover:bg-amber-950 text-amber-300 border-amber-500/40'
+                }`}
+              >
+                <MessageSquareWarning className="w-4 h-4" />
+                <span>{order.customer_satisfaction === 'changes_requested' ? '⚠ Wants Some Changes' : 'Wants Some Changes'}</span>
+              </button>
+            </div>
+
+            {order.customer_satisfaction === 'changes_requested' && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={changesNote}
+                  onChange={(e) => setChangesNote(e.target.value)}
+                  placeholder="Enter requested cake changes..."
+                  className="flex-1 bg-[#12162a] border border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateOrder(order.id, {
+                      customer_satisfaction: 'changes_requested',
+                      customer_satisfaction_note: changesNote.trim(),
+                      customer_satisfaction_at: new Date().toISOString(),
+                      customer_satisfaction_by: session?.name || 'Staff'
+                    });
+                    showNotification(`📝 Saved change note for Order #${order.order_number}`);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black cursor-pointer"
+                >
+                  Save Note
+                </button>
+              </div>
+            )}
           </div>
 
         </div>

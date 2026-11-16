@@ -14,7 +14,10 @@ import {
   Cake,
   AlertTriangle,
   Layers,
-  X
+  X,
+  ThumbsUp,
+  MessageSquareWarning,
+  ImageOff
 } from 'lucide-react';
 import { useOMSCard } from '../lib/store';
 import { getCountdownInfo, getDeliveryTimeInfo, formatTo12Hour } from '../lib/timeUtils';
@@ -120,6 +123,12 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   const [customReasonInput, setCustomReasonInput] = useState<string>(() =>
     order.late_reason && !DELAY_REASONS.includes(order.late_reason) ? order.late_reason : ''
   );
+  const [changesNoteInput, setChangesNoteInput] = useState<string>(order.customer_satisfaction_note || '');
+  const [showChangesNoteBox, setShowChangesNoteBox] = useState<boolean>(
+    order.customer_satisfaction === 'changes_requested'
+  );
+  const [attachedImgError, setAttachedImgError] = useState(false);
+  const [deliveryImgError, setDeliveryImgError] = useState(false);
   const [, setLiveTick] = useState(0);
 
   useEffect(() => {
@@ -147,6 +156,11 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
     }
   }, [order.late_reason]);
 
+  useEffect(() => {
+    setChangesNoteInput(order.customer_satisfaction_note || '');
+    setShowChangesNoteBox(order.customer_satisfaction === 'changes_requested');
+  }, [order.customer_satisfaction, order.customer_satisfaction_note]);
+
   const isSelected = Boolean(selectedOrderIds?.includes(order.id));
   const countdown = getCountdownInfo(order);
   const timeInfo = getDeliveryTimeInfo(order);
@@ -159,8 +173,17 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   const advanceVal = isPaidFull ? totalVal : (pType === 'due' ? 0 : (Number(order.advance_amount) || 0));
   const remainingVal = isPaidFull ? 0 : (pType === 'due' ? totalVal : Math.max(0, totalVal - advanceVal));
 
-  const attachedPhoto = (order.item_image_url && !order.item_image_url.startsWith('[') ? order.item_image_url : '') ||
-    (order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') ? order.delivery_photo_url : '');
+  const itemPhotoUrl = order.item_image_url && !order.item_image_url.startsWith('[') ? order.item_image_url : '';
+  const deliveryPhotoUrl = order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') ? order.delivery_photo_url : '';
+  const attachedPhoto = itemPhotoUrl || deliveryPhotoUrl;
+
+  useEffect(() => {
+    setAttachedImgError(false);
+  }, [attachedPhoto]);
+
+  useEffect(() => {
+    setDeliveryImgError(false);
+  }, [deliveryPhotoUrl]);
 
   const addressDisplay = isPickupOrder
     ? 'In-Store Pickup'
@@ -265,6 +288,69 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
     if (trimmed !== (order.late_reason || '')) {
       updateOrder(order.id, { late_reason: trimmed });
     }
+  };
+
+  const handleMarkSatisfaction = (e: React.MouseEvent, status: 'satisfied' | 'changes_requested') => {
+    e.stopPropagation();
+    const actor = session?.name || 'Staff';
+    const nowIso = new Date().toISOString();
+    if (status === 'satisfied') {
+      if (order.customer_satisfaction === 'satisfied') {
+        updateOrder(order.id, {
+          customer_satisfaction: null,
+          customer_satisfaction_note: '',
+          customer_satisfaction_at: null,
+          customer_satisfaction_by: null
+        });
+        setShowChangesNoteBox(false);
+        return;
+      }
+      updateOrder(order.id, {
+        customer_satisfaction: 'satisfied',
+        customer_satisfaction_note: '',
+        customer_satisfaction_at: nowIso,
+        customer_satisfaction_by: actor
+      });
+      setShowChangesNoteBox(false);
+      setChangesNoteInput('');
+      showNotification(`✅ Order #${order.order_number} marked: Customer Satisfied with Cake!`);
+      return;
+    }
+
+    setShowChangesNoteBox(true);
+    if (order.customer_satisfaction !== 'changes_requested') {
+      updateOrder(order.id, {
+        customer_satisfaction: 'changes_requested',
+        customer_satisfaction_note: changesNoteInput.trim(),
+        customer_satisfaction_at: nowIso,
+        customer_satisfaction_by: actor
+      });
+      showNotification(`⚠️ Order #${order.order_number} marked: Customer Wants Some Changes!`);
+    }
+  };
+
+  const handleSaveChangesNote = (e?: React.SyntheticEvent) => {
+    if (e) e.stopPropagation();
+    const trimmed = changesNoteInput.trim();
+    updateOrder(order.id, {
+      customer_satisfaction: 'changes_requested',
+      customer_satisfaction_note: trimmed,
+      customer_satisfaction_at: new Date().toISOString(),
+      customer_satisfaction_by: session?.name || 'Staff'
+    });
+    showNotification(`📝 Saved customer change request for Order #${order.order_number}`);
+  };
+
+  const handleClearSatisfaction = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setShowChangesNoteBox(false);
+    setChangesNoteInput('');
+    updateOrder(order.id, {
+      customer_satisfaction: null,
+      customer_satisfaction_note: '',
+      customer_satisfaction_at: null,
+      customer_satisfaction_by: null
+    });
   };
 
   const handlePrintSingle = (e: React.MouseEvent) => {
@@ -545,14 +631,21 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                   className="bg-[#0d1122]/95 border border-indigo-950/90 hover:border-purple-500/50 rounded-xl p-2.5 flex items-center justify-between gap-3 transition"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <img
-                      src={attachedPhoto}
-                      alt="Attached Cake"
-                      referrerPolicy="no-referrer"
-                      className="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-slate-900"
-                    />
+                    {!attachedImgError ? (
+                      <img
+                        src={attachedPhoto}
+                        alt="Attached Cake"
+                        referrerPolicy="no-referrer"
+                        onError={() => setAttachedImgError(true)}
+                        className="w-11 h-11 rounded-lg object-cover border border-slate-700 shrink-0 bg-slate-900"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-lg border border-slate-700 shrink-0 bg-slate-900 flex items-center justify-center text-slate-500">
+                        <ImageOff className="w-4 h-4" />
+                      </div>
+                    )}
                     <span className="text-xs font-bold text-slate-200 truncate">
-                      Click to view attached cake/item photo
+                      {attachedImgError ? 'Tap to preview / reload cake photo' : 'Click to view attached cake/item photo'}
                     </span>
                   </div>
                   <Eye className="w-4 h-4 text-purple-400 shrink-0 mr-1" />
@@ -619,6 +712,95 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                 >
                   {sendingWaType === 'reminder' ? 'Sending...' : sentWaType === 'reminder' ? '✓ Sent' : 'Reminder'}
                 </button>
+              </div>
+
+              {/* Row 7b: Customer Cake Photo Satisfaction Feedback */}
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`rounded-xl p-2.5 border space-y-2 transition ${
+                  order.customer_satisfaction === 'satisfied'
+                    ? 'bg-emerald-950/35 border-emerald-500/50'
+                    : order.customer_satisfaction === 'changes_requested'
+                    ? 'bg-amber-950/35 border-amber-500/50'
+                    : 'bg-[#0d1122]/95 border-indigo-950/90'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
+                    Cake Photo Feedback:
+                  </span>
+                  {order.customer_satisfaction && (
+                    <button
+                      type="button"
+                      onClick={handleClearSatisfaction}
+                      className="text-[10px] font-bold text-slate-400 hover:text-white inline-flex items-center gap-0.5 cursor-pointer"
+                      title="Clear feedback"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>Clear</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={(e) => handleMarkSatisfaction(e, 'satisfied')}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black border inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                      order.customer_satisfaction === 'satisfied'
+                        ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm shadow-emerald-950/60'
+                        : 'bg-[#0b231d] hover:bg-emerald-950 text-emerald-300 border-emerald-500/40'
+                    }`}
+                  >
+                    <ThumbsUp className="w-3.5 h-3.5 shrink-0" />
+                    <span>{order.customer_satisfaction === 'satisfied' ? '✓ Satisfied' : 'Satisfied'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={(e) => handleMarkSatisfaction(e, 'changes_requested')}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black border inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                      order.customer_satisfaction === 'changes_requested'
+                        ? 'bg-amber-600 text-slate-950 border-amber-300 shadow-sm shadow-amber-950/60'
+                        : 'bg-[#2a1a0d] hover:bg-amber-950 text-amber-300 border-amber-500/40'
+                    }`}
+                  >
+                    <MessageSquareWarning className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {order.customer_satisfaction === 'changes_requested' ? '⚠ Wants Changes' : 'Wants Some Changes'}
+                    </span>
+                  </button>
+                </div>
+
+                {(showChangesNoteBox || order.customer_satisfaction === 'changes_requested') && (
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <input
+                      type="text"
+                      value={changesNoteInput}
+                      onChange={(e) => setChangesNoteInput(e.target.value)}
+                      onBlur={() => {
+                        if (changesNoteInput.trim() !== (order.customer_satisfaction_note || '')) {
+                          handleSaveChangesNote();
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveChangesNote(e);
+                        }
+                      }}
+                      placeholder="What changes did customer ask for?"
+                      className="flex-1 min-w-0 bg-[#090c18] border border-amber-500/50 rounded-lg px-2.5 py-1 text-[11px] font-semibold text-amber-100 placeholder-amber-200/40 focus:outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={(e) => handleSaveChangesNote(e)}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-black shrink-0 transition cursor-pointer"
+                    >
+                      Save
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Row 8: PAYMENT Box with Audit Line */}
@@ -831,7 +1013,7 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                       </span>
                     )}
                   </div>
-                  {order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') && (
+                  {deliveryPhotoUrl && (
                     <div
                       onClick={(e) => {
                         e.stopPropagation();
@@ -839,12 +1021,19 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                       }}
                       className="flex items-center gap-2.5 p-2 rounded-lg bg-black/40 border border-emerald-500/40 cursor-pointer hover:border-emerald-400 transition"
                     >
-                      <img
-                        src={order.delivery_photo_url}
-                        alt="Delivery Proof"
-                        referrerPolicy="no-referrer"
-                        className="w-10 h-10 rounded-lg object-cover border border-emerald-400/60 shrink-0"
-                      />
+                      {!deliveryImgError ? (
+                        <img
+                          src={deliveryPhotoUrl}
+                          alt="Delivery Proof"
+                          referrerPolicy="no-referrer"
+                          onError={() => setDeliveryImgError(true)}
+                          className="w-10 h-10 rounded-lg object-cover border border-emerald-400/60 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-lg border border-emerald-400/60 shrink-0 bg-slate-900 flex items-center justify-center text-emerald-400">
+                          <ImageOff className="w-4 h-4" />
+                        </div>
+                      )}
                       <div className="min-w-0 flex-1">
                         <span className="text-[11px] font-extrabold text-emerald-300 block">📸 Proof of Delivery Photo</span>
                         <span className="text-[10px] text-slate-300 block truncate">Click to view full rider proof image</span>
@@ -932,12 +1121,38 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <img
-              src={attachedPhoto}
-              alt={order.item_type}
-              referrerPolicy="no-referrer"
-              className="w-full max-h-[75vh] object-contain rounded-xl bg-black"
-            />
+            <div className="space-y-3 max-h-[78vh] overflow-y-auto">
+              {itemPhotoUrl && (
+                <div className="space-y-1">
+                  {deliveryPhotoUrl && deliveryPhotoUrl !== itemPhotoUrl && (
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-purple-300">
+                      Cake / Reference Photo
+                    </span>
+                  )}
+                  <img
+                    src={itemPhotoUrl}
+                    alt={order.item_type}
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-[65vh] object-contain rounded-xl bg-black"
+                  />
+                </div>
+              )}
+              {deliveryPhotoUrl && deliveryPhotoUrl !== itemPhotoUrl && (
+                <div className="space-y-1">
+                  {itemPhotoUrl && (
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
+                      Delivery Proof Photo
+                    </span>
+                  )}
+                  <img
+                    src={deliveryPhotoUrl}
+                    alt="Delivery Proof"
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-[65vh] object-contain rounded-xl bg-black"
+                  />
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -957,6 +1172,10 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
       (a.advance_bill_number || '') === (b.advance_bill_number || '') &&
       (a.final_bill_number || '') === (b.final_bill_number || '') &&
       (a.late_reason || '') === (b.late_reason || '') &&
+      (a.item_image_url || '') === (b.item_image_url || '') &&
+      (a.delivery_photo_url || '') === (b.delivery_photo_url || '') &&
+      (a.customer_satisfaction || '') === (b.customer_satisfaction || '') &&
+      (a.customer_satisfaction_note || '') === (b.customer_satisfaction_note || '') &&
       Number(a.total_amount || 0) === Number(b.total_amount || 0) &&
       Number(a.advance_amount || 0) === Number(b.advance_amount || 0) &&
       Number(a.remaining_balance || 0) === Number(b.remaining_balance || 0) &&
