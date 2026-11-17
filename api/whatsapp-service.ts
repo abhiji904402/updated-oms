@@ -54,6 +54,7 @@ let conflictRetryCount = 0;
 let auth401RetryCount = 0;
 let autoReconnectHaltedByPhone = false;
 let lastSocketActivityAt = 0;
+const revokedMeIds = new Set<string>();
 
 let activePeerUrl: string | null = null;
 let isSelfPeerUrl = false;
@@ -71,6 +72,8 @@ const LEADER_TTL_MS = 60000;
 const DEFAULT_WA_VERSION: [number, number, number] = [2, 3000, 1043857760];
 
 let cloudBackupTimer: NodeJS.Timeout | null = null;
+let lastFirestoreLeaderKey = '';
+let lastBackedUpSessionDigest = '';
 
 // In-memory engine state
 const state: WAEngineState = {
@@ -196,7 +199,10 @@ export async function publishLeaderLease(active: boolean): Promise<void> {
       body: JSON.stringify(payload)
     }).catch(() => {});
 
-    if (firestoreCloudHooks.saveLeader) {
+    // Only write leader lease to Firestore when leadership state/identity changes (avoids 4,320+ daily Firestore writes)
+    const leaderKey = `${payload.instanceId}|${payload.connected}|${payload.phoneNumber || ''}`;
+    if (firestoreCloudHooks.saveLeader && leaderKey !== lastFirestoreLeaderKey) {
+      lastFirestoreLeaderKey = leaderKey;
       await firestoreCloudHooks.saveLeader(payload).catch(() => {});
     }
   } catch {}
@@ -417,7 +423,14 @@ export async function backupSessionToCloud(allowWhenReconnecting = false, allowD
       compressedFilesBase64 = zlib.gzipSync(JSON.stringify(files), { level: 6 }).toString('base64');
     }
 
+    const digest = `${parsedCreds.me.id}|${files.length}|${compressedFilesBase64.length}|${compressedFilesBase64.slice(0, 64)}|${compressedFilesBase64.slice(-64)}`;
+    if (!allowDiskSeedWhenEmpty && digest === lastBackedUpSessionDigest) {
+      state.cloudSynced = true;
+      return;
+    }
+
     const cleanPhone = String(parsedCreds.me.id).split(':')[0].replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
+    // Never overwrite a valid Cloud Backup with an older/unverified mirror disk cache
     const payload = {
       format: 'gzip-v1',
       compressedFilesBase64,
@@ -445,20 +458,21 @@ export async function backupSessionToCloud(allowWhenReconnecting = false, allowD
       firestoreCloudHooks.saveSession ? firestoreCloudHooks.saveSession(payload) : Promise.resolve()
     ]);
 
+    lastBackedUpSessionDigest = digest;
     state.cloudSynced = true;
   } catch (err) {
     console.error('Failed backing up WA session to cloud:', err);
   }
 }
 
-// Bootstrap Cloud Backup from local disk ONLY if Cloud Session is currently empty (prevents losing QR link across restarts)
+// Bootstrap Cloud Backup ONLY from a verified live socket (never upload unverified/stale disk creds from a mirror node)
 export async function ensureCloudBackupFromDiskIfEmpty(): Promise<void> {
   try {
-    if (!hasExistingSession()) return;
+    if (!isHoldingLiveSocket()) return;
     const cloudCheck = await fetch(`${CLOUD_SESSION_URL}?shallow=true`).catch(() => null);
     const cloudVal = cloudCheck && cloudCheck.ok ? await cloudCheck.json().catch(() => null) : null;
     if (!cloudVal) {
-      await backupSessionToCloud(true, true);
+      await backupSessionToCloud(true, false);
     }
   } catch {}
 }
@@ -546,6 +560,21 @@ function unpackBackupFiles(data: any): { name: string; content: string }[] | nul
   return null;
 }
 
+function extractCredsMeId(parsed: any): string | null {
+  const creds = parsed?.creds && typeof parsed.creds === 'object' ? parsed.creds : parsed;
+  return typeof creds?.me?.id === 'string' && creds.me.id ? creds.me.id : null;
+}
+
+function getCurrentLocalMeId(): string | null {
+  try {
+    const p = path.join(sessionDir, 'creds.json');
+    if (fs.existsSync(p)) {
+      return extractCredsMeId(JSON.parse(fs.readFileSync(p, 'utf-8')));
+    }
+  } catch {}
+  return null;
+}
+
 function isValidBackupPayload(data: any): boolean {
   const files = unpackBackupFiles(data);
   if (!files || files.length === 0) return false;
@@ -553,10 +582,33 @@ function isValidBackupPayload(data: any): boolean {
   if (!credsFile?.content) return false;
   try {
     const parsed = JSON.parse(credsFile.content);
-    return isValidPairedCreds(parsed);
+    if (!isValidPairedCreds(parsed)) return false;
+    const meId = extractCredsMeId(parsed);
+    if (meId && revokedMeIds.has(meId)) return false;
+    return true;
   } catch {
     return false;
   }
+}
+
+async function clearCloudIfMatchingMeId(targetMeId: string | null): Promise<void> {
+  if (!targetMeId) return;
+  try {
+    const res = await fetch(CLOUD_SESSION_URL).catch(() => null);
+    if (res && res.ok) {
+      const cloudData: any = await res.json().catch(() => null);
+      const files = unpackBackupFiles(cloudData);
+      const cf = files?.find((f: any) => f?.name === 'creds.json');
+      const cloudMeId = cloudData?.meId || (cf?.content ? extractCredsMeId(JSON.parse(cf.content)) : null);
+      if (cloudMeId && cloudMeId === targetMeId) {
+        await Promise.allSettled([
+          fetch(CLOUD_SESSION_URL, { method: 'DELETE' }),
+          fetch(CLOUD_SESSION_ARCHIVE_URL, { method: 'DELETE' }),
+          firestoreCloudHooks.clearSession ? firestoreCloudHooks.clearSession() : Promise.resolve()
+        ]);
+      }
+    }
+  } catch {}
 }
 
 // Restore verified paired session from Firebase RTDB, Firestore, or Immutable Cloud Archive
@@ -1021,41 +1073,47 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
           const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
           const isReplaced = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
 
-          console.log(`WhatsApp connection closed. Status Code: ${statusCode}. Detail: ${errRaw.slice(0, 220)}`);
           state.isSocketHolder = false;
 
           if (isLoggedOut) {
+            const failedMeId = getCurrentLocalMeId();
+            if (failedMeId) {
+              revokedMeIds.add(failedMeId);
+            }
             cleanupExistingSocket();
-            // 1. Before assuming phone logged out, check if an external live peer actually holds the session!
+            await publishLeaderLease(false).catch(() => {});
+
+            // 1. Check if an external live peer already holds an active session
             const peerAlive = await syncPeerAndCloudState(true);
             if (peerAlive) {
-              console.log('ℹ️ Local socket closed (401), but Live Peer holds active session. Switched cleanly to Mirror Mode.');
+              console.log('ℹ️ Local WhatsApp token superseded; live peer holds active session. Switched cleanly to Mirror Mode.');
+              wipeDeadCredentials(false);
               return;
             }
 
-            // 2. If NOT explicitly removed by phone, attempt automatic self-heal recovery from local/cloud archive
-            //    so overnight sleep / transient conflict never silently logs the user out!
-            if (!isExplicitDeviceRemoved && shouldReconnect && auth401RetryCount < 2) {
+            // 2. Check once whether Cloud has a DIFFERENT, non-revoked session we can restore
+            if (!isExplicitDeviceRemoved && shouldReconnect && auth401RetryCount < 1) {
               auth401RetryCount++;
-              console.log(`🔄 Transient 401 detected without device_removed. Attempting recovery #${auth401RetryCount} from Cloud/Disk without logging out...`);
-              state.connected = false;
-              state.sessionState = 'connecting';
-              const delayMs = auth401RetryCount === 1 ? 3500 : 9000;
-              if (reconnectTimer) clearTimeout(reconnectTimer);
-              reconnectTimer = setTimeout(async () => {
-                try {
-                  if (auth401RetryCount === 1) {
-                    await restoreSessionFromCloud();
-                  }
-                  await startWhatsAppEngine(false);
-                } catch {}
-              }, delayMs);
-              return;
+              const restoredNewer = await restoreSessionFromCloud().catch(() => false);
+              const restoredMeId = restoredNewer ? getCurrentLocalMeId() : null;
+              if (restoredNewer && restoredMeId && restoredMeId !== failedMeId && !revokedMeIds.has(restoredMeId)) {
+                console.log('🔄 Found newer non-revoked WhatsApp session in Cloud; reconnecting cleanly...');
+                state.connected = false;
+                state.sessionState = 'connecting';
+                if (reconnectTimer) clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(() => {
+                  startWhatsAppEngine(false).catch(() => {});
+                }, 2000);
+                return;
+              }
             }
 
-            // 3. Confirmed device_removed on phone or repeated 401 failure: halt reconnect loop cleanly,
-            //    NEVER delete Cloud Archive unless user explicitly clicks Manual Unlink!
+            // 3. Device token was rejected by WhatsApp (401/device_removed) and no peer/newer cloud session exists:
+            //    clean up the dead token once so boots & QR generation work cleanly without repeating 401 failures!
+            console.log(`ℹ️ WhatsApp linked device (${failedMeId || 'unknown'}) is no longer active on phone (${statusCode}). Ready for fresh QR link.`);
             autoReconnectHaltedByPhone = true;
+            wipeDeadCredentials(false);
+            clearCloudIfMatchingMeId(failedMeId).catch(() => {});
             state.connected = false;
             state.alreadyLinkedOnOtherDevice = false;
             state.phoneNumber = undefined;
@@ -1063,9 +1121,11 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
             state.sessionState = 'disconnected';
             state.lastError = isExplicitDeviceRemoved
               ? 'WhatsApp was unlinked from your phone (Linked Devices). Scan QR Code to link again.'
-              : 'Session requires re-verification. Click Generate QR Code or Restore Cloud Session.';
+              : 'Previous WhatsApp device session expired on phone. Scan QR Code once to re-link permanently.';
             return;
           }
+
+          console.log(`WhatsApp connection closed. Status Code: ${statusCode}`);
 
           if (isRestartRequired) {
             if (reconnectTimer) clearTimeout(reconnectTimer);

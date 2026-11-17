@@ -204,7 +204,7 @@ export function safeSaveOrdersToLocalStorage(ordersToSave: Order[], immediate = 
     _pendingOrdersToSave = null;
     try {
       // Only save latest 50 orders without large base64 payloads to localStorage to keep memory footprint tiny
-      const toLocalImg = (val: string | null | undefined, orderId: string, kind: 'item' | 'delivery') => {
+      const toLocalImg = (val: string | null | undefined, orderId: string, kind: 'item' | 'delivery' | 'cert') => {
         if (!val || typeof val !== 'string') return '';
         const trimmed = val.trim();
         if (!trimmed || trimmed.startsWith('[')) return '';
@@ -219,7 +219,8 @@ export function safeSaveOrdersToLocalStorage(ordersToSave: Order[], immediate = 
       const recentOrders = dataset.slice(0, 50).map((o) => ({
         ...o,
         item_image_url: toLocalImg(o.item_image_url, o.id, 'item'),
-        delivery_photo_url: toLocalImg(o.delivery_photo_url, o.id, 'delivery')
+        delivery_photo_url: toLocalImg(o.delivery_photo_url, o.id, 'delivery'),
+        customer_satisfaction_screenshot: toLocalImg(o.customer_satisfaction_screenshot, o.id, 'cert')
       }));
       localStorage.setItem(LOCAL_STORAGE_KEY_ORDERS, JSON.stringify(recentOrders));
     } catch (e3) {
@@ -293,6 +294,9 @@ function stripProxyImagesForFirestore<T extends Record<string, any>>(payload: T)
   if (typeof copy.delivery_photo_url === 'string' && copy.delivery_photo_url.startsWith('/api/orders/')) {
     delete copy.delivery_photo_url;
   }
+  if (typeof copy.customer_satisfaction_screenshot === 'string' && copy.customer_satisfaction_screenshot.startsWith('/api/orders/')) {
+    delete copy.customer_satisfaction_screenshot;
+  }
   return copy;
 }
 
@@ -312,6 +316,7 @@ function isOrderEquivalent(a: Order, b: Order): boolean {
       (a.delivery_photo_url || '') === (b.delivery_photo_url || '') &&
       (a.customer_satisfaction || '') === (b.customer_satisfaction || '') &&
       (a.customer_satisfaction_note || '') === (b.customer_satisfaction_note || '') &&
+      (a.customer_satisfaction_screenshot || '') === (b.customer_satisfaction_screenshot || '') &&
       Number(a.total_amount || 0) === Number(b.total_amount || 0) &&
       Number(a.advance_amount || 0) === Number(b.advance_amount || 0) &&
       Number(a.remaining_balance || 0) === Number(b.remaining_balance || 0) &&
@@ -610,6 +615,9 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const bestItemImg = pickBestClientImage(incoming.item_image_url, existing.item_image_url);
       const bestDelivImg = pickBestClientImage(incoming.delivery_photo_url, existing.delivery_photo_url);
+      const bestCertImg = incoming.customer_satisfaction === null || incoming.customer_satisfaction_screenshot === ''
+        ? ''
+        : pickBestClientImage(incoming.customer_satisfaction_screenshot, existing.customer_satisfaction_screenshot);
 
       // 1. If one is delivered and the other is not, NEVER revert delivered unless the incoming update is an explicit cancellation
       const existingTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
@@ -624,6 +632,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...incoming,
           item_image_url: bestItemImg,
           delivery_photo_url: bestDelivImg,
+          customer_satisfaction_screenshot: bestCertImg,
           status: 'delivered',
           delivery_confirmation_pending: isConfPending,
           rider_delivered: true,
@@ -639,6 +648,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...incoming,
             item_image_url: bestItemImg,
             delivery_photo_url: bestDelivImg,
+            customer_satisfaction_screenshot: bestCertImg,
             status: 'cancelled'
           };
         }
@@ -650,6 +660,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...existing,
           item_image_url: bestItemImg,
           delivery_photo_url: bestDelivImg,
+          customer_satisfaction_screenshot: bestCertImg,
           status: 'delivered',
           delivery_confirmation_pending: isConfPending,
           rider_delivered: true,
@@ -659,8 +670,8 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const candidate: Order = incomingTime >= existingTime
-        ? { ...existing, ...incoming, item_image_url: bestItemImg, delivery_photo_url: bestDelivImg }
-        : { ...incoming, ...existing, item_image_url: bestItemImg, delivery_photo_url: bestDelivImg };
+        ? { ...existing, ...incoming, item_image_url: bestItemImg, delivery_photo_url: bestDelivImg, customer_satisfaction_screenshot: bestCertImg }
+        : { ...incoming, ...existing, item_image_url: bestItemImg, delivery_photo_url: bestDelivImg, customer_satisfaction_screenshot: bestCertImg };
       return isOrderEquivalent(existing, candidate) ? existing : candidate;
     };
 
@@ -1104,6 +1115,9 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                       foundMatch = true;
                       const bestItemImg = pickBestClientImage(updatedOrder.item_image_url, o.item_image_url);
                       const bestDelivImg = pickBestClientImage(updatedOrder.delivery_photo_url, o.delivery_photo_url);
+                      const bestCertImg = updatedOrder.customer_satisfaction === null || updatedOrder.customer_satisfaction_screenshot === ''
+                        ? ''
+                        : pickBestClientImage(updatedOrder.customer_satisfaction_screenshot, o.customer_satisfaction_screenshot);
                       let candidate: Order;
                       if (o.status === 'delivered' && updatedOrder.status !== 'delivered' && updatedOrder.status !== 'cancelled') {
                         candidate = {
@@ -1111,6 +1125,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           ...updatedOrder,
                           item_image_url: bestItemImg,
                           delivery_photo_url: bestDelivImg,
+                          customer_satisfaction_screenshot: bestCertImg,
                           status: 'delivered' as OrderStatus,
                           rider_delivered: true,
                           delivery_confirmation_pending: updatedOrder.delivery_confirmation_pending !== undefined
@@ -1127,6 +1142,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                           ...updatedOrder,
                           item_image_url: bestItemImg,
                           delivery_photo_url: bestDelivImg,
+                          customer_satisfaction_screenshot: bestCertImg,
                           id: o.id
                         };
                       }
@@ -1617,11 +1633,12 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Helper function to sanitize order payload for webhook (strips huge base64 images so sync is instant)
   const sanitizeOrderForSync = (order: Order): Partial<Order> => {
-    const { item_image_url, delivery_photo_url, ...rest } = order;
+    const { item_image_url, delivery_photo_url, customer_satisfaction_screenshot, ...rest } = order;
     return {
       ...rest,
       item_image_url: item_image_url ? (item_image_url.startsWith('data:') ? '[image]' : item_image_url) : '',
-      delivery_photo_url: delivery_photo_url ? (delivery_photo_url.startsWith('data:') ? '[photo]' : delivery_photo_url) : ''
+      delivery_photo_url: delivery_photo_url ? (delivery_photo_url.startsWith('data:') ? '[photo]' : delivery_photo_url) : '',
+      customer_satisfaction_screenshot: customer_satisfaction_screenshot ? (customer_satisfaction_screenshot.startsWith('data:') ? '[screenshot]' : customer_satisfaction_screenshot) : ''
     };
   };
 

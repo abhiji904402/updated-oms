@@ -262,7 +262,7 @@ function pickBestImageField(incoming: any, existing: any): string {
 function findSiblingImageByOrderNumber(
   ordersMap: Map<string, any> | undefined,
   orderNumber: any,
-  field: 'item_image_url' | 'delivery_photo_url'
+  field: 'item_image_url' | 'delivery_photo_url' | 'customer_satisfaction_screenshot'
 ): string {
   if (!ordersMap) return '';
   const num = Number(orderNumber) || 0;
@@ -368,11 +368,18 @@ async function processBackgroundSyncQueue() {
           await batch.commit();
         } catch (err: any) {
           const msg = String(err?.message || err || '');
-          if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('INVALID_ARGUMENT') || msg.includes('exceeds the limit')) {
+          if (
+            msg.includes('RESOURCE_EXHAUSTED') ||
+            msg.includes('resource-exhausted') ||
+            msg.includes('Quota exceeded') ||
+            msg.includes('Quota limit') ||
+            msg.includes('INVALID_ARGUMENT') ||
+            msg.includes('exceeds the limit')
+          ) {
             isFirestoreConnected = false;
             setTimeout(() => {
               isFirestoreConnected = true;
-            }, 10 * 60 * 1000);
+            }, 30 * 60 * 1000);
           }
         }
       }
@@ -413,6 +420,7 @@ const OrderSchema = new mongoose.Schema({
   delivery_confirmation_pending: Boolean,
   customer_satisfaction: String,
   customer_satisfaction_note: String,
+  customer_satisfaction_screenshot: String,
   customer_satisfaction_at: String,
   customer_satisfaction_by: String,
   notes: String,
@@ -526,280 +534,17 @@ async function tryConnectMongo() {
 tryConnectMongo();
 
 // =========================================================================
-// AUTHORITATIVE SERVER FIRESTORE BRIDGE
-// Connects to Firestore 'broomies-v2' on high-speed server network.
-// Keeps in-memory cache synchronized with Firestore in real-time.
+// AUTHORITATIVE LIVE DATABASE ENGINE
+// Powered by Firebase Realtime Database ('broms-734a5-default-rtdb'),
+// MongoDB, RAM/Disk WAL, and SSE (no Cloud Firestore daily quota limits).
 // =========================================================================
 let firestoreDb: any = null;
 let isFirestoreConnected = false;
 
 async function tryConnectFirestore() {
-  try {
-    const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(configPath)) return;
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    const config = JSON.parse(raw);
-    const { initializeApp, getApps } = await import('firebase/app');
-    const {
-      getFirestore,
-      initializeFirestore,
-      collection,
-      onSnapshot,
-      doc,
-      getDoc,
-      getDocFromServer,
-      setDoc,
-      deleteDoc,
-      setLogLevel
-    } = await import('firebase/firestore');
-    setLogLevel('silent'); // Prevent RESOURCE_EXHAUSTED logs from spamming
-
-    const app = getApps().length > 0 ? getApps()[0] : initializeApp(config, 'backend-server');
-    try {
-      firestoreDb = initializeFirestore(app, { experimentalForceLongPolling: true }, config.firestoreDatabaseId || undefined);
-    } catch {
-      firestoreDb = getFirestore(app, config.firestoreDatabaseId || undefined);
-    }
-
-    // Validate real server connection per Firebase integration guidelines
-    try {
-      await getDocFromServer(doc(firestoreDb, 'system_settings', 'health_check'));
-    } catch (connErr: any) {
-      if (String(connErr?.message || '').includes('the client is offline')) {
-        console.warn('[Firestore Server Bridge] Client offline notice:', connErr.message);
-      }
-    }
-
-    isFirestoreConnected = true;
-    console.log(`✅ [Firestore Server Bridge] Connected to database: ${config.firestoreDatabaseId || 'default'}`);
-
-    // Wire WhatsApp Cloud Session + Live Leader Lease into 'broomies-v2' Firestore
-    setWhatsAppCloudHooks({
-      saveSession: async (payload: any) => {
-        if (!firestoreDb) return;
-        await setDoc(doc(firestoreDb, 'system_settings', 'wa_cloud_session'), payload);
-      },
-      loadSession: async () => {
-        if (!firestoreDb) return null;
-        const snap = await getDoc(doc(firestoreDb, 'system_settings', 'wa_cloud_session'));
-        return snap.exists() ? snap.data() : null;
-      },
-      clearSession: async () => {
-        if (!firestoreDb) return;
-        await deleteDoc(doc(firestoreDb, 'system_settings', 'wa_cloud_session'));
-        await deleteDoc(doc(firestoreDb, 'system_settings', 'wa_live_leader'));
-      },
-      saveLeader: async (payload: any) => {
-        if (!firestoreDb) return;
-        await setDoc(doc(firestoreDb, 'system_settings', 'wa_live_leader'), payload);
-      },
-      loadLeader: async () => {
-        if (!firestoreDb) return null;
-        const snap = await getDoc(doc(firestoreDb, 'system_settings', 'wa_live_leader'));
-        return snap.exists() ? snap.data() : null;
-      }
-    });
-
-    // Now that Firestore hooks are wired, restore from Firestore if still disconnected or ensure cloud backup exists
-    (async () => {
-      try {
-        if (!isHoldingLiveSocket() && !getEngineState().alreadyLinkedOnOtherDevice && !isAutoReconnectHalted()) {
-          if (!hasExistingSession()) {
-            const restored = await restoreSessionFromCloud();
-            if (restored) {
-              console.log('🚀 [Firestore Bridge] Restored WhatsApp session from Firestore and reconnecting...');
-              await startWhatsAppEngine(false);
-            }
-          } else {
-            ensureCloudBackupFromDiskIfEmpty().catch(() => {});
-          }
-        }
-      } catch {}
-    })();
-
-    // Real-time listener for deletion tombstones (prevents resurrection of deleted orders)
-    onSnapshot(collection(firestoreDb, 'deleted_orders'), (snapshot) => {
-      const delCache = cache['deleted_orders'];
-      const ordersCache = cache['orders'];
-      let purged = 0;
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (change.type !== 'removed') {
-          const tomb = { ...change.doc.data(), id };
-          delCache.map.set(id, tomb);
-          if (ordersCache.map.has(id)) {
-            ordersCache.map.delete(id);
-            broadcastMutation({ collection: 'orders', action: 'delete', id, data: tomb });
-            purged++;
-          }
-        }
-      });
-      if (purged > 0) {
-        ordersCache.version += 1;
-        ordersCache.lastUpdated = Date.now();
-        persistToDisk();
-      }
-    }, () => {});
-
-    // Real-time listener for orders on high-speed server connection
-    onSnapshot(collection(firestoreDb, 'orders'), (snapshot) => {
-      const c = cache['orders'];
-      const delCache = cache['deleted_orders'];
-      let changesCount = 0;
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (change.type === 'removed') {
-          if (c.map.has(id)) {
-            c.map.delete(id);
-            broadcastMutation({ collection: 'orders', action: 'delete', id });
-            changesCount++;
-          }
-        } else {
-          // Do not resurrect orders that are marked deleted in tombstones
-          const tomb: any = delCache.map.get(id);
-          const item: any = { ...change.doc.data(), id };
-          const incomingTime = new Date(item.updated_at || item.created_at || 0).getTime();
-          if (tomb && Number(tomb.deleted_at || 0) > incomingTime) {
-            return;
-          }
-
-          const existing: any = c.map.get(id);
-          if (existing) {
-            const existingTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
-            if (existingTime > incomingTime) {
-              return;
-            }
-            if (existing.status === 'delivered' && item.status !== 'delivered' && item.status !== 'cancelled') {
-              return;
-            }
-          }
-          const merged = existing
-            ? {
-                ...existing,
-                ...item,
-                id,
-                item_image_url: pickBestImageField(item.item_image_url, existing.item_image_url),
-                delivery_photo_url: pickBestImageField(item.delivery_photo_url, existing.delivery_photo_url)
-              }
-            : item;
-          c.map.set(id, merged);
-          changesCount++;
-          if (change.type === 'modified' || (change.type === 'added' && c.isReady)) {
-            broadcastMutation({ collection: 'orders', action: 'update', id, data: merged });
-          }
-        }
-      });
-      if (changesCount > 0) {
-        c.isReady = true;
-        c.lastUpdated = Date.now();
-        c.version += 1;
-        persistToDisk();
-      }
-    }, (err) => {
-      console.warn('[Firestore Server Bridge] Orders snapshot warning:', err.message);
-    });
-
-    // Real-time listener for delivery_partners
-    onSnapshot(collection(firestoreDb, 'delivery_partners'), (snapshot) => {
-      const c = cache['delivery_partners'];
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (change.type === 'removed') {
-          c.map.delete(id);
-          broadcastMutation({ collection: 'delivery_partners', action: 'delete', id });
-        } else {
-          const item = { ...change.doc.data(), id };
-          c.map.set(id, item);
-          broadcastMutation({ collection: 'delivery_partners', action: 'set', id, data: item });
-        }
-      });
-      c.isReady = true;
-      c.lastUpdated = Date.now();
-      persistToDisk();
-    }, () => {});
-
-    // Real-time listener for outlet_locations
-    onSnapshot(collection(firestoreDb, 'outlet_locations'), (snapshot) => {
-      const c = cache['outlet_locations'];
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (change.type === 'removed') {
-          c.map.delete(id);
-          broadcastMutation({ collection: 'outlet_locations', action: 'delete', id });
-        } else {
-          const item = { ...change.doc.data(), id };
-          c.map.set(id, item);
-          broadcastMutation({ collection: 'outlet_locations', action: 'set', id, data: item });
-        }
-      });
-      c.isReady = true;
-      c.lastUpdated = Date.now();
-      persistToDisk();
-    }, () => {});
-
-    // Real-time listener for system_settings
-    onSnapshot(collection(firestoreDb, 'system_settings'), (snapshot) => {
-      const c = cache['system_settings'];
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (id === 'wa_cloud_session' || id === 'wa_live_leader' || id === 'health_check') return;
-        if (change.type === 'removed') {
-          c.map.delete(id);
-          broadcastMutation({ collection: 'system_settings', action: 'delete', id });
-        } else {
-          const item = { _id: id, id, data: change.doc.data() };
-          c.map.set(id, item);
-          broadcastMutation({ collection: 'system_settings', action: 'set', id, data: item });
-        }
-      });
-      c.isReady = true;
-      c.lastUpdated = Date.now();
-      persistToDisk();
-    }, () => {});
-
-    // Real-time listener for synced WhatsApp Outbox & Dispatch Logs
-    onSnapshot(collection(firestoreDb, 'whatsapp_pending_queue'), (snapshot) => {
-      const c = cache['whatsapp_pending_queue'];
-      let hasNewItems = false;
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (change.type === 'removed') {
-          c.map.delete(id);
-          broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'delete', id });
-        } else {
-          const item = { ...change.doc.data(), id };
-          c.map.set(id, item);
-          broadcastMutation({ collection: 'whatsapp_pending_queue', action: 'set', id, data: item });
-          hasNewItems = true;
-        }
-      });
-      c.isReady = true;
-      persistToDisk();
-      if (hasNewItems && isHoldingLiveSocket() && !isFlushingWhatsAppQueue) {
-        processPendingWhatsAppQueue().catch(() => {});
-      }
-    }, () => {});
-
-    onSnapshot(collection(firestoreDb, 'whatsapp_logs'), (snapshot) => {
-      const c = cache['whatsapp_logs'];
-      snapshot.docChanges().forEach((change) => {
-        const id = change.doc.id;
-        if (change.type === 'removed') {
-          c.map.delete(id);
-          broadcastMutation({ collection: 'whatsapp_logs', action: 'delete', id });
-        } else {
-          const item = { ...change.doc.data(), id };
-          c.map.set(id, item);
-          broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id, data: item });
-        }
-      });
-      c.isReady = true;
-      persistToDisk();
-    }, () => {});
-
-  } catch (err: any) {
-    console.warn('[Firestore Server Bridge] Initialization notice:', err.message);
-  }
+  // Cloud Firestore bridge intentionally disabled; Firebase Realtime Database is active.
+  firestoreDb = null;
+  isFirestoreConnected = false;
 }
 tryConnectFirestore();
 
@@ -976,7 +721,10 @@ setTimeout(() => {
                     ...ord,
                     id,
                     item_image_url: pickBestImageField(ord.item_image_url, existing.item_image_url),
-                    delivery_photo_url: pickBestImageField(ord.delivery_photo_url, existing.delivery_photo_url)
+                    delivery_photo_url: pickBestImageField(ord.delivery_photo_url, existing.delivery_photo_url),
+                    customer_satisfaction_screenshot: ord.customer_satisfaction === null
+                      ? ''
+                      : pickBestImageField(ord.customer_satisfaction_screenshot, existing.customer_satisfaction_screenshot)
                   };
                   c.map.set(id, merged);
                   broadcastMutation({ collection: 'orders', action: 'update', id, data: merged });
@@ -1721,6 +1469,9 @@ apiRouter.post('/whatsapp/generate-qr', async (req, res) => {
             sessionState: 'connected',
             message: 'Restored existing WhatsApp session without needing a new QR!'
           });
+        }
+        if (isAutoReconnectHalted() || !hasExistingSession()) {
+          break;
         }
         await new Promise((r) => setTimeout(r, 250));
       }
@@ -2468,8 +2219,12 @@ apiRouter.post('/whatsapp/clear-logs', (req, res) => {
 apiRouter.get('/orders/:id/image/:field', (req, res) => {
   try {
     const id = String(req.params.id);
-    const field: 'delivery_photo_url' | 'item_image_url' =
-      req.params.field === 'delivery' ? 'delivery_photo_url' : 'item_image_url';
+    const field: 'delivery_photo_url' | 'item_image_url' | 'customer_satisfaction_screenshot' =
+      req.params.field === 'delivery'
+        ? 'delivery_photo_url'
+        : req.params.field === 'cert' || req.params.field === 'certification'
+        ? 'customer_satisfaction_screenshot'
+        : 'item_image_url';
     const ordersMap = cache['orders']?.map;
     const ord = ordersMap?.get(id);
     let val = ord?.[field];
@@ -2538,12 +2293,18 @@ apiRouter.get('/:collection', async (req, res) => {
           const tIncoming = new Date(ord.updated_at || ord.created_at || 0).getTime();
           const bestItemImg = pickBestImageField(ord.item_image_url, existing.item_image_url);
           const bestDelivImg = pickBestImageField(ord.delivery_photo_url, existing.delivery_photo_url);
+          const bestCertImg = pickBestImageField(ord.customer_satisfaction_screenshot, existing.customer_satisfaction_screenshot);
 
           const mergeSat = (primary: any, secondary: any) => ({
             ...(primary.customer_satisfaction !== undefined
               ? {
                   customer_satisfaction: primary.customer_satisfaction,
                   customer_satisfaction_note: primary.customer_satisfaction_note ?? secondary.customer_satisfaction_note,
+                  customer_satisfaction_screenshot: primary.customer_satisfaction === null
+                    ? ''
+                    : (primary.customer_satisfaction_screenshot !== undefined
+                        ? (primary.customer_satisfaction_screenshot === '' ? '' : bestCertImg)
+                        : secondary.customer_satisfaction_screenshot),
                   customer_satisfaction_at: primary.customer_satisfaction_at ?? secondary.customer_satisfaction_at,
                   customer_satisfaction_by: primary.customer_satisfaction_by ?? secondary.customer_satisfaction_by
                 }
@@ -2551,6 +2312,7 @@ apiRouter.get('/:collection', async (req, res) => {
               ? {
                   customer_satisfaction: secondary.customer_satisfaction,
                   customer_satisfaction_note: secondary.customer_satisfaction_note,
+                  customer_satisfaction_screenshot: secondary.customer_satisfaction_screenshot,
                   customer_satisfaction_at: secondary.customer_satisfaction_at,
                   customer_satisfaction_by: secondary.customer_satisfaction_by
                 }
@@ -2639,14 +2401,16 @@ apiRouter.get('/:collection', async (req, res) => {
             ((v.startsWith('data:') && v.length > 400) || (v.length > 400 && /^(\/9j\/|iVBORw0|R0lGOD|UklGR)/.test(v)));
           const hasBigItemImg = isBigBase64(o.item_image_url);
           const hasBigDelivImg = isBigBase64(o.delivery_photo_url);
-          const cleanProxyOrPlaceholder = (v: any, field: 'item_image_url' | 'delivery_photo_url') => {
+          const hasBigCertImg = isBigBase64(o.customer_satisfaction_screenshot);
+          const cleanProxyOrPlaceholder = (v: any, field: 'item_image_url' | 'delivery_photo_url' | 'customer_satisfaction_screenshot') => {
             if (typeof v !== 'string') return undefined;
             const t = v.trim();
             if (!t || t.startsWith('[') || t.startsWith('/api/orders/')) {
               const recovered = findSiblingImageByOrderNumber(c.map, o.order_number, field);
               if (recovered) {
+                const kind = field === 'delivery_photo_url' ? 'delivery' : field === 'customer_satisfaction_screenshot' ? 'cert' : 'item';
                 return isBigBase64(recovered)
-                  ? `/api/orders/${o.id}/image/${field === 'delivery_photo_url' ? 'delivery' : 'item'}`
+                  ? `/api/orders/${o.id}/image/${kind}`
                   : recovered;
               }
               return '';
@@ -2659,12 +2423,16 @@ apiRouter.get('/:collection', async (req, res) => {
           const delivOverride = hasBigDelivImg
             ? `/api/orders/${o.id}/image/delivery`
             : cleanProxyOrPlaceholder(o.delivery_photo_url, 'delivery_photo_url');
+          const certOverride = hasBigCertImg
+            ? `/api/orders/${o.id}/image/cert`
+            : cleanProxyOrPlaceholder(o.customer_satisfaction_screenshot, 'customer_satisfaction_screenshot');
 
-          if (itemOverride === undefined && delivOverride === undefined) return o;
+          if (itemOverride === undefined && delivOverride === undefined && certOverride === undefined) return o;
           return {
             ...o,
             ...(itemOverride !== undefined ? { item_image_url: itemOverride } : {}),
-            ...(delivOverride !== undefined ? { delivery_photo_url: delivOverride } : {})
+            ...(delivOverride !== undefined ? { delivery_photo_url: delivOverride } : {}),
+            ...(certOverride !== undefined ? { customer_satisfaction_screenshot: certOverride } : {})
           };
         });
       }
@@ -2729,7 +2497,7 @@ apiRouter.post('/:collection/:id', async (req, res) => {
       if (collName === 'orders') {
         const prevDoc = c.map.get(id);
         const orderNum = clean.order_number || prevDoc?.order_number;
-        const restoreImg = (incomingVal: any, prevVal: any, field: 'item_image_url' | 'delivery_photo_url') => {
+        const restoreImg = (incomingVal: any, prevVal: any, field: 'item_image_url' | 'delivery_photo_url' | 'customer_satisfaction_screenshot') => {
           if (isRealImagePayload(incomingVal)) return incomingVal.trim();
           if (typeof incomingVal === 'string' && (incomingVal.startsWith('/api/orders/') || incomingVal.startsWith('['))) {
             return isRealImagePayload(prevVal) ? prevVal : (findSiblingImageByOrderNumber(c.map, orderNum, field) || prevVal || '');
@@ -2741,6 +2509,9 @@ apiRouter.post('/:collection/:id', async (req, res) => {
         };
         clean.item_image_url = restoreImg(clean.item_image_url, prevDoc?.item_image_url, 'item_image_url');
         clean.delivery_photo_url = restoreImg(clean.delivery_photo_url, prevDoc?.delivery_photo_url, 'delivery_photo_url');
+        clean.customer_satisfaction_screenshot = clean.customer_satisfaction_screenshot === '' || clean.customer_satisfaction_screenshot === null
+          ? ''
+          : restoreImg(clean.customer_satisfaction_screenshot, prevDoc?.customer_satisfaction_screenshot, 'customer_satisfaction_screenshot');
         // Clear any old deletion tombstone if this exact ID is re-created
         cache['deleted_orders']?.map.delete(id);
       }
@@ -2769,7 +2540,10 @@ apiRouter.post('/:collection/:id', async (req, res) => {
                 ...clean,
                 id: otherId,
                 item_image_url: pickBestImageField(clean.item_image_url, ord.item_image_url),
-                delivery_photo_url: pickBestImageField(clean.delivery_photo_url, ord.delivery_photo_url)
+                delivery_photo_url: pickBestImageField(clean.delivery_photo_url, ord.delivery_photo_url),
+                customer_satisfaction_screenshot: clean.customer_satisfaction_screenshot === ''
+                  ? ''
+                  : pickBestImageField(clean.customer_satisfaction_screenshot, ord.customer_satisfaction_screenshot)
               };
               c.map.set(otherId, synced);
             }
@@ -2838,7 +2612,7 @@ apiRouter.put('/:collection/:id', async (req, res) => {
       delete clean.__v;
       if (collName === 'orders') {
         const orderNum = clean.order_number || existing?.order_number;
-        const restoreImg = (incomingVal: any, prevVal: any, field: 'item_image_url' | 'delivery_photo_url') => {
+        const restoreImg = (incomingVal: any, prevVal: any, field: 'item_image_url' | 'delivery_photo_url' | 'customer_satisfaction_screenshot') => {
           if (incomingVal === undefined) return prevVal;
           if (isRealImagePayload(incomingVal)) return incomingVal.trim();
           if (typeof incomingVal === 'string' && (incomingVal.startsWith('/api/orders/') || incomingVal.startsWith('['))) {
@@ -2850,6 +2624,10 @@ apiRouter.put('/:collection/:id', async (req, res) => {
         if (resolvedItem !== undefined) clean.item_image_url = resolvedItem;
         const resolvedDeliv = restoreImg(clean.delivery_photo_url, existing?.delivery_photo_url, 'delivery_photo_url');
         if (resolvedDeliv !== undefined) clean.delivery_photo_url = resolvedDeliv;
+        if (clean.customer_satisfaction_screenshot !== '' && clean.customer_satisfaction_screenshot !== null) {
+          const resolvedCert = restoreImg(clean.customer_satisfaction_screenshot, existing?.customer_satisfaction_screenshot, 'customer_satisfaction_screenshot');
+          if (resolvedCert !== undefined) clean.customer_satisfaction_screenshot = resolvedCert;
+        }
       }
       const merged = { ...existing, ...clean, id };
       if (!merged.updated_at) {
@@ -2882,7 +2660,10 @@ apiRouter.put('/:collection/:id', async (req, res) => {
                 ...merged,
                 id: otherId,
                 item_image_url: pickBestImageField(merged.item_image_url, ord.item_image_url),
-                delivery_photo_url: pickBestImageField(merged.delivery_photo_url, ord.delivery_photo_url)
+                delivery_photo_url: pickBestImageField(merged.delivery_photo_url, ord.delivery_photo_url),
+                customer_satisfaction_screenshot: clean.customer_satisfaction_screenshot === '' || clean.customer_satisfaction_screenshot === null
+                  ? ''
+                  : pickBestImageField(merged.customer_satisfaction_screenshot, ord.customer_satisfaction_screenshot)
               };
               c.map.set(otherId, synced);
             }

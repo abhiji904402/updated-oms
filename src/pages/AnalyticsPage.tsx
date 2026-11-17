@@ -510,11 +510,11 @@ export const AnalyticsPage = React.memo(() => {
         {selectedSatisfactionFilter !== 'ALL' && (
           <div className="flex items-center gap-2 bg-[#0d1226] border border-indigo-900/60 px-3.5 py-2 rounded-xl text-xs font-bold text-indigo-200 shadow-sm">
             <span>
-              Feedback:{' '}
+              Cake Design Certify:{' '}
               {selectedSatisfactionFilter === 'satisfied'
-                ? 'Satisfied'
+                ? 'Yes'
                 : selectedSatisfactionFilter === 'changes_requested'
-                ? 'Wants Some Changes'
+                ? 'No'
                 : 'Not Marked'}
             </span>
             <button
@@ -559,15 +559,15 @@ export const AnalyticsPage = React.memo(() => {
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1 font-semibold">Cake Satisfaction</label>
+            <label className="block text-slate-400 mb-1 font-semibold">Cake Design Certify</label>
             <select
               value={selectedSatisfactionFilter}
               onChange={(e) => setSelectedSatisfactionFilter(e.target.value as any)}
               className="w-full bg-[#12162a] border border-indigo-950 rounded-lg px-3 py-1.5 text-slate-100 focus:outline-none focus:border-purple-500"
             >
-              <option value="ALL">All Feedback</option>
-              <option value="satisfied">✓ Satisfied</option>
-              <option value="changes_requested">⚠ Wants Some Changes</option>
+              <option value="ALL">All</option>
+              <option value="satisfied">Yes (Satisfied)</option>
+              <option value="changes_requested">No (Not Satisfied)</option>
               <option value="pending">Not Marked Yet</option>
             </select>
           </div>
@@ -945,11 +945,11 @@ export const AnalyticsPage = React.memo(() => {
           <div className="flex flex-wrap items-center gap-2">
             <span className="px-3 py-1 rounded-full bg-emerald-950/90 border border-emerald-700/70 text-emerald-300 text-xs font-bold inline-flex items-center gap-1.5">
               <ThumbsUp className="w-3.5 h-3.5" />
-              <span>Satisfied: {satisfactionCounts.satisfied}</span>
+              <span>Yes: {satisfactionCounts.satisfied}</span>
             </span>
             <span className="px-3 py-1 rounded-full bg-amber-950/90 border border-amber-700/70 text-amber-300 text-xs font-bold inline-flex items-center gap-1.5">
               <MessageSquareWarning className="w-3.5 h-3.5" />
-              <span>Wants Changes: {satisfactionCounts.changesRequested}</span>
+              <span>No: {satisfactionCounts.changesRequested}</span>
             </span>
             <span className="px-3 py-1 rounded-full bg-indigo-950 border border-indigo-800 text-indigo-300 text-xs font-bold">
               {filteredOrders.length} orders
@@ -965,12 +965,12 @@ export const AnalyticsPage = React.memo(() => {
                 <th className="py-3 px-3">OUTLET</th>
                 <th className="py-3 px-3">CUSTOMER</th>
                 <th className="py-3 px-3 text-center">IMAGE</th>
+                <th className="py-3 px-3 text-center text-emerald-300">CAKE DESIGN CERTIFY</th>
                 <th className="py-3 px-3">ITEM & QTY</th>
                 <th className="py-3 px-3 text-pink-300">NAME / ICING ON CAKE</th>
                 <th className="py-3 px-3">AMOUNT</th>
                 <th className="py-3 px-3">PAYMENT</th>
                 <th className="py-3 px-3">STATUS</th>
-                <th className="py-3 px-3 text-emerald-300">CAKE SATISFACTION</th>
                 <th className="py-3 px-3">DEL. DATE</th>
                 <th className="py-3 px-3">EXP. TIME</th>
                 <th className="py-3 px-3">ACT. TIME</th>
@@ -1009,6 +1009,53 @@ export const AnalyticsPage = React.memo(() => {
                       {/* CAKE IMAGE */}
                       <td className="py-2 px-3 text-center">
                         <ReportOrderImage order={ord} onPreview={setPreviewOrder} />
+                      </td>
+                      {/* CAKE SATISFACTION */}
+                      <td className="py-3 px-3 text-center">
+                        {ord.customer_satisfaction === 'satisfied' ? (
+                          <div className="flex flex-col items-center gap-1">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950/90 text-emerald-300 border border-emerald-700/80 whitespace-nowrap">
+                              <ThumbsUp className="w-3 h-3" />
+                              <span>Yes</span>
+                            </span>
+                            {getValidImageUrl(ord.customer_satisfaction_screenshot) && (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewOrder(ord)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-900/50 hover:bg-emerald-800/70 border border-emerald-500/40 text-[10px] font-bold text-emerald-200 cursor-pointer"
+                                title="View Certified Screenshot"
+                              >
+                                <img
+                                  src={getValidImageUrl(ord.customer_satisfaction_screenshot)}
+                                  alt="Certified"
+                                  referrerPolicy="no-referrer"
+                                  className="w-4 h-4 rounded object-cover"
+                                />
+                                <span>Proof</span>
+                              </button>
+                            )}
+                          </div>
+                        ) : ord.customer_satisfaction === 'changes_requested' ? (
+                          <div className="space-y-0.5 flex flex-col items-center">
+                            <span
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-950/90 text-rose-300 border border-rose-700/80 whitespace-nowrap"
+                              title={ord.customer_satisfaction_note || 'Not Satisfied'}
+                            >
+                              <MessageSquareWarning className="w-3 h-3" />
+                              <span>No</span>
+                            </span>
+                            {ord.customer_satisfaction_note && (
+                              <div
+                                className="text-[10px] text-amber-200/90 font-medium max-w-[140px] truncate"
+                                title={ord.customer_satisfaction_note}
+                              >
+                                {ord.customer_satisfaction_note}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-500 text-xs italic">—</span>
+                        )}
                       </td>
                       {/* ITEM & QTY */}
                       <td className="py-3 px-3 text-slate-200">
@@ -1058,35 +1105,6 @@ export const AnalyticsPage = React.memo(() => {
                           <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/90 text-amber-300 border border-amber-800/80 uppercase">
                             {ord.status}
                           </span>
-                        )}
-                      </td>
-                      {/* CAKE SATISFACTION */}
-                      <td className="py-3 px-3">
-                        {ord.customer_satisfaction === 'satisfied' ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-950/90 text-emerald-300 border border-emerald-700/80 whitespace-nowrap">
-                            <ThumbsUp className="w-3 h-3" />
-                            <span>Satisfied</span>
-                          </span>
-                        ) : ord.customer_satisfaction === 'changes_requested' ? (
-                          <div className="space-y-0.5">
-                            <span
-                              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/90 text-amber-300 border border-amber-700/80 whitespace-nowrap"
-                              title={ord.customer_satisfaction_note || 'Wants Some Changes'}
-                            >
-                              <MessageSquareWarning className="w-3 h-3" />
-                              <span>Wants Changes</span>
-                            </span>
-                            {ord.customer_satisfaction_note && (
-                              <div
-                                className="text-[10px] text-amber-200/90 font-medium max-w-[160px] truncate"
-                                title={ord.customer_satisfaction_note}
-                              >
-                                {ord.customer_satisfaction_note}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-slate-500 text-xs italic">—</span>
                         )}
                       </td>
                       {/* DEL. DATE */}
@@ -1230,6 +1248,19 @@ export const AnalyticsPage = React.memo(() => {
                     />
                   </div>
                 )}
+              {getValidImageUrl(previewOrder.customer_satisfaction_screenshot) && (
+                <div className="space-y-1">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300">
+                    Certified Screenshot
+                  </span>
+                  <img
+                    src={getValidImageUrl(previewOrder.customer_satisfaction_screenshot)}
+                    alt={`Certified Screenshot #${previewOrder.order_number}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-[60vh] object-contain rounded-xl bg-black"
+                  />
+                </div>
+              )}
             </div>
           </div>
         </div>

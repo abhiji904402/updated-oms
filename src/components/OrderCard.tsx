@@ -17,9 +17,13 @@ import {
   X,
   ThumbsUp,
   MessageSquareWarning,
-  ImageOff
+  ImageOff,
+  Upload,
+  ClipboardPaste,
+  Trash2
 } from 'lucide-react';
 import { useOMSCard } from '../lib/store';
+import { compressImage } from '../lib/imageCompressor';
 import { getCountdownInfo, getDeliveryTimeInfo, formatTo12Hour } from '../lib/timeUtils';
 import { getDeliveredByDisplayName } from '../lib/orderLogic';
 import { printThermalReceipts } from '../lib/thermalPrint';
@@ -129,6 +133,10 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   );
   const [attachedImgError, setAttachedImgError] = useState(false);
   const [deliveryImgError, setDeliveryImgError] = useState(false);
+  const [certImgError, setCertImgError] = useState(false);
+  const [isUploadingCertScreenshot, setIsUploadingCertScreenshot] = useState(false);
+  const [previewCertOpen, setPreviewCertOpen] = useState(false);
+  const certFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [, setLiveTick] = useState(0);
 
   useEffect(() => {
@@ -175,6 +183,7 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
 
   const itemPhotoUrl = order.item_image_url && !order.item_image_url.startsWith('[') ? order.item_image_url : '';
   const deliveryPhotoUrl = order.delivery_photo_url && !order.delivery_photo_url.startsWith('[') ? order.delivery_photo_url : '';
+  const certScreenshotUrl = order.customer_satisfaction_screenshot && !order.customer_satisfaction_screenshot.startsWith('[') ? order.customer_satisfaction_screenshot : '';
   const attachedPhoto = itemPhotoUrl || deliveryPhotoUrl;
 
   useEffect(() => {
@@ -184,6 +193,10 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
   useEffect(() => {
     setDeliveryImgError(false);
   }, [deliveryPhotoUrl]);
+
+  useEffect(() => {
+    setCertImgError(false);
+  }, [certScreenshotUrl]);
 
   const addressDisplay = isPickupOrder
     ? 'In-Store Pickup'
@@ -348,9 +361,74 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
     updateOrder(order.id, {
       customer_satisfaction: null,
       customer_satisfaction_note: '',
+      customer_satisfaction_screenshot: '',
       customer_satisfaction_at: null,
       customer_satisfaction_by: null
     });
+  };
+
+  const attachCertScreenshotFile = async (file: File) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    setIsUploadingCertScreenshot(true);
+    try {
+      const compressed = await compressImage(file, 900, 0.75);
+      updateOrder(order.id, {
+        customer_satisfaction: 'satisfied',
+        customer_satisfaction_note: '',
+        customer_satisfaction_screenshot: compressed,
+        customer_satisfaction_at: new Date().toISOString(),
+        customer_satisfaction_by: session?.name || 'Staff'
+      });
+      showNotification(`📸 Certified screenshot attached to Order #${order.order_number}!`);
+    } catch {
+      showNotification(`⚠️ Could not process screenshot for Order #${order.order_number}`);
+    } finally {
+      setIsUploadingCertScreenshot(false);
+    }
+  };
+
+  const handleCertScreenshotPaste = (e: React.ClipboardEvent) => {
+    if (order.customer_satisfaction !== 'satisfied') return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          e.stopPropagation();
+          attachCertScreenshotFile(file);
+          break;
+        }
+      }
+    }
+  };
+
+  const handleCertScreenshotFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    e.stopPropagation();
+    const file = e.target.files?.[0];
+    if (file) {
+      attachCertScreenshotFile(file);
+    }
+    e.target.value = '';
+  };
+
+  const handleCertScreenshotDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const file = e.dataTransfer?.files?.[0];
+    if (file && file.type.startsWith('image/')) {
+      attachCertScreenshotFile(file);
+    }
+  };
+
+  const handleRemoveCertScreenshot = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    updateOrder(order.id, {
+      customer_satisfaction_screenshot: ''
+    });
+    showNotification(`🗑️ Removed certified screenshot for Order #${order.order_number}`);
   };
 
   const handlePrintSingle = (e: React.MouseEvent) => {
@@ -717,6 +795,7 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
               {/* Row 7b: Customer Cake Photo Satisfaction Feedback */}
               <div
                 onClick={(e) => e.stopPropagation()}
+                onPaste={handleCertScreenshotPaste}
                 className={`rounded-xl p-2.5 border space-y-2 transition ${
                   order.customer_satisfaction === 'satisfied'
                     ? 'bg-emerald-950/35 border-emerald-500/50'
@@ -771,6 +850,105 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
                     </span>
                   </button>
                 </div>
+
+                {order.customer_satisfaction === 'satisfied' && (
+                  <div
+                    tabIndex={0}
+                    onPaste={handleCertScreenshotPaste}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onDrop={handleCertScreenshotDrop}
+                    className="rounded-lg border border-dashed border-emerald-500/50 bg-[#071813]/90 p-2 focus:outline-none focus:ring-2 focus:ring-emerald-400/70 transition"
+                  >
+                    <input
+                      ref={certFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleCertScreenshotFileSelect}
+                      className="hidden"
+                    />
+                    {certScreenshotUrl && !certImgError ? (
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPreviewCertOpen(true);
+                          }}
+                          className="w-12 h-12 rounded-lg overflow-hidden border border-emerald-400/60 bg-black shrink-0 cursor-pointer hover:opacity-90 transition"
+                          title="Click to view certified screenshot"
+                        >
+                          <img
+                            src={certScreenshotUrl}
+                            alt="Certified Screenshot"
+                            referrerPolicy="no-referrer"
+                            onError={() => setCertImgError(true)}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-emerald-300 truncate">
+                              ✓ Certified Screenshot
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                certFileInputRef.current?.click();
+                              }}
+                              className="px-2 py-0.5 rounded bg-emerald-900/70 hover:bg-emerald-800 border border-emerald-500/40 text-emerald-200 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Upload className="w-2.5 h-2.5" />
+                              <span>Select</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRemoveCertScreenshot}
+                              className="px-2 py-0.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                              <span>Remove</span>
+                            </button>
+                            <span className="text-[9px] text-emerald-400/75 font-mono">
+                              or Ctrl+V
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <ClipboardPaste className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-extrabold text-emerald-200 truncate">
+                              {isUploadingCertScreenshot ? 'Attaching screenshot...' : 'Attach Certified Screenshot'}
+                            </div>
+                            <div className="text-[9px] text-emerald-300/75 truncate">
+                              Click here & press <span className="font-mono font-bold text-emerald-200">Ctrl+V</span> to paste or select
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isUploadingCertScreenshot}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            certFileInputRef.current?.click();
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black inline-flex items-center gap-1 shrink-0 transition cursor-pointer disabled:opacity-50"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>Select</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {(showChangesNoteBox || order.customer_satisfaction === 'changes_requested') && (
                   <div className="flex items-center gap-1.5 pt-0.5">
@@ -1156,6 +1334,37 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
           </div>
         </div>
       )}
+      {/* Lightbox Modal for Certified Screenshot */}
+      {previewCertOpen && certScreenshotUrl && (
+        <div
+          onClick={() => setPreviewCertOpen(false)}
+          className="fixed inset-0 z-[95] bg-black/85 backdrop-blur-md flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative bg-[#0e111d] border border-emerald-500/40 rounded-2xl p-3 max-w-lg w-full shadow-2xl space-y-2"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-indigo-950">
+              <span className="text-xs font-extrabold text-emerald-300">
+                Order #{order.order_number} — Certified Screenshot
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewCertOpen(false)}
+                className="p-1 rounded-lg bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={certScreenshotUrl}
+              alt={`Certified Screenshot #${order.order_number}`}
+              referrerPolicy="no-referrer"
+              className="w-full max-h-[70vh] object-contain rounded-xl bg-black"
+            />
+          </div>
+        </div>
+      )}
     </>
   );
 }, (prevProps, nextProps) => {
@@ -1176,6 +1385,7 @@ export const OrderCard: React.FC<OrderCardProps> = React.memo(({ order, onView, 
       (a.delivery_photo_url || '') === (b.delivery_photo_url || '') &&
       (a.customer_satisfaction || '') === (b.customer_satisfaction || '') &&
       (a.customer_satisfaction_note || '') === (b.customer_satisfaction_note || '') &&
+      (a.customer_satisfaction_screenshot || '') === (b.customer_satisfaction_screenshot || '') &&
       Number(a.total_amount || 0) === Number(b.total_amount || 0) &&
       Number(a.advance_amount || 0) === Number(b.advance_amount || 0) &&
       Number(a.remaining_balance || 0) === Number(b.remaining_balance || 0) &&

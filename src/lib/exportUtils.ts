@@ -29,7 +29,7 @@ export function exportToCSV(orders: Order[], filename = 'broomies_orders.csv') {
     'Adv Bill No.',
     'Final Bill No.',
     'Order Status',
-    'Cake Satisfaction',
+    'Cake Design Certify',
     'Satisfaction Note',
     'Delivery Partner',
     'Delivered By',
@@ -70,7 +70,7 @@ export function exportToCSV(orders: Order[], filename = 'broomies_orders.csv') {
       `"${advBill || 'N/A'}"`,
       `"${finalBill || 'N/A'}"`,
       o.status,
-      `"${o.customer_satisfaction === 'satisfied' ? 'Satisfied' : o.customer_satisfaction === 'changes_requested' ? 'Wants Some Changes' : ''}"`,
+      `"${o.customer_satisfaction === 'satisfied' ? 'Yes' : o.customer_satisfaction === 'changes_requested' ? 'No' : ''}"`,
       `"${(o.customer_satisfaction_note || '').replace(/"/g, '""')}"`,
       `"${o.delivery_partner || 'Unassigned'}"`,
       `"${deliveredByDisplay}"`,
@@ -96,6 +96,15 @@ function getPrintableCakeImageUrl(o: Order): string {
   const raw = (itemRaw && !itemRaw.startsWith('[') ? itemRaw : '') ||
     (delivRaw && !delivRaw.startsWith('[') ? delivRaw : '');
   if (!raw) return '';
+  if (raw.startsWith('/') && typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin}${raw}`;
+  }
+  return raw;
+}
+
+function getPrintableCertScreenshotUrl(o: Order): string {
+  const raw = String(o.customer_satisfaction_screenshot || '').trim();
+  if (!raw || raw.startsWith('[')) return '';
   if (raw.startsWith('/') && typeof window !== 'undefined' && window.location?.origin) {
     return `${window.location.origin}${raw}`;
   }
@@ -225,6 +234,7 @@ export function printPDFReport(orders: Order[], title = 'Broomies Bakery - Maste
         const cakeImgCellHtml = cakeImgUrl
           ? `<img src="${escapeHtmlAttr(cakeImgUrl)}" alt="Cake #${o.order_number}" class="cake-thumb" onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.style.display='inline';" /><span style="display:none; color:#94a3b8; font-size:9px;">No Image</span>`
           : `<span style="color: #94a3b8; font-size: 9px;">No Image</span>`;
+        const certImgUrl = getPrintableCertScreenshotUrl(o);
 
         return `
     <tr>
@@ -237,6 +247,13 @@ export function printPDFReport(orders: Order[], title = 'Broomies Bakery - Maste
       </td>
       <td style="text-align: center; vertical-align: middle;">
         ${cakeImgCellHtml}
+      </td>
+      <td style="text-align: center; vertical-align: middle;">
+        ${o.customer_satisfaction === 'satisfied'
+          ? `<span style="font-weight: 700; font-size: 9px; color: #15803d; background: #dcfce7; border: 1px solid #86efac; padding: 2px 6px; border-radius: 4px; display: inline-block;">Yes</span>${certImgUrl ? `<div style="margin-top:4px;"><img src="${escapeHtmlAttr(certImgUrl)}" alt="Certified" style="width:34px;height:34px;object-fit:cover;border-radius:4px;border:1px solid #86efac;" onerror="this.style.display='none'" /></div>` : ''}`
+          : o.customer_satisfaction === 'changes_requested'
+          ? `<span style="font-weight: 700; font-size: 9px; color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5; padding: 2px 6px; border-radius: 4px; display: inline-block;">No</span>${o.customer_satisfaction_note ? `<div style="font-size: 9px; color: #78350f; margin-top: 3px;">${escapeHtmlAttr(o.customer_satisfaction_note)}</div>` : ''}`
+          : `<span style="color: #94a3b8; font-size: 9px;">—</span>`}
       </td>
       <td>
         <strong>${o.item_type}</strong> (x${o.quantity})<br/>
@@ -273,13 +290,6 @@ export function printPDFReport(orders: Order[], title = 'Broomies Bakery - Maste
           ${displayStatus}
         </span>
         <div style="font-size: 10px; color: #475569; margin-top: 3px;">Pay: ${o.payment_type.toUpperCase()}</div>
-      </td>
-      <td>
-        ${o.customer_satisfaction === 'satisfied'
-          ? `<span style="font-weight: 700; font-size: 9px; color: #15803d; background: #dcfce7; border: 1px solid #86efac; padding: 2px 5px; border-radius: 4px; display: inline-block;">✓ Satisfied</span>`
-          : o.customer_satisfaction === 'changes_requested'
-          ? `<span style="font-weight: 700; font-size: 9px; color: #b45309; background: #fef3c7; border: 1px solid #fcd34d; padding: 2px 5px; border-radius: 4px; display: inline-block;">⚠ Wants Changes</span>${o.customer_satisfaction_note ? `<div style="font-size: 9px; color: #78350f; margin-top: 3px;">${escapeHtmlAttr(o.customer_satisfaction_note)}</div>` : ''}`
-          : `<span style="color: #94a3b8; font-size: 9px;">—</span>`}
       </td>
       <td>
         <div style="font-weight: 700; color: #0f172a; font-size: 11px;">
@@ -368,13 +378,13 @@ export function printPDFReport(orders: Order[], title = 'Broomies Bakery - Maste
               <th style="width: 6%;">Outlet</th>
               <th style="width: 12%;">Customer & Address</th>
               <th style="width: 7%; text-align: center;">Cake Image</th>
+              <th style="width: 7%; text-align: center;">Cake Design Certify</th>
               <th style="width: 9%;">Item Details</th>
               <th style="width: 11%;">Name / Icing on Cake</th>
               <th style="width: 8%;">Dates</th>
               <th style="width: 10%;">Time Tracking</th>
               <th style="width: 8%;">Payment (₹)</th>
               <th style="width: 7%;">Status</th>
-              <th style="width: 7%;">Cake Satisfaction</th>
               <th style="width: 6%;">Delivered By</th>
               <th style="width: 6%;">Remarks</th>
               <th style="width: 5%;">Bill No(s)</th>

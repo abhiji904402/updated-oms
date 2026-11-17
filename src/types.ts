@@ -79,6 +79,7 @@ export interface Order {
   otp?: string;
   customer_satisfaction?: CustomerSatisfaction | null;
   customer_satisfaction_note?: string;
+  customer_satisfaction_screenshot?: string | null;
   customer_satisfaction_at?: string | null;
   customer_satisfaction_by?: string | null;
   created_at: string;

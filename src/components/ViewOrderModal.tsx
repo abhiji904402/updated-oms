@@ -23,8 +23,12 @@ import {
   Cake,
   ThumbsUp,
   MessageSquareWarning,
-  ImageOff
+  ImageOff,
+  Upload,
+  ClipboardPaste,
+  Trash2
 } from 'lucide-react';
+import { compressImage } from '../lib/imageCompressor';
 import { getDeliveryTimeInfo, formatTo12Hour } from '../lib/timeUtils';
 import { getDeliveredByDisplayName } from '../lib/orderLogic';
 
@@ -48,6 +52,8 @@ export const ViewOrderModal: React.FC<ViewOrderModalProps> = ({
   const [changesNote, setChangesNote] = React.useState('');
   const [itemImgError, setItemImgError] = React.useState(false);
   const [deliveryImgError, setDeliveryImgError] = React.useState(false);
+  const [isUploadingCert, setIsUploadingCert] = React.useState(false);
+  const certInputRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
     setChangesNote(order?.customer_satisfaction_note || '');
@@ -56,6 +62,47 @@ export const ViewOrderModal: React.FC<ViewOrderModalProps> = ({
   }, [order?.id, order?.customer_satisfaction_note, order?.item_image_url, order?.delivery_photo_url]);
 
   if (!isOpen || !order) return null;
+
+  const certScreenshot = order.customer_satisfaction_screenshot && !order.customer_satisfaction_screenshot.startsWith('[')
+    ? order.customer_satisfaction_screenshot
+    : '';
+
+  const handleAttachCertFile = async (file: File) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    setIsUploadingCert(true);
+    try {
+      const compressed = await compressImage(file, 900, 0.75);
+      updateOrder(order.id, {
+        customer_satisfaction: 'satisfied',
+        customer_satisfaction_note: '',
+        customer_satisfaction_screenshot: compressed,
+        customer_satisfaction_at: new Date().toISOString(),
+        customer_satisfaction_by: session?.name || 'Staff'
+      });
+      showNotification(`📸 Certified screenshot attached to Order #${order.order_number}!`);
+    } catch {
+      showNotification(`⚠️ Could not process screenshot for Order #${order.order_number}`);
+    } finally {
+      setIsUploadingCert(false);
+    }
+  };
+
+  const handleCertPaste = (e: React.ClipboardEvent) => {
+    if (order.customer_satisfaction !== 'satisfied') return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.startsWith('image/')) {
+        const file = items[i].getAsFile();
+        if (file) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleAttachCertFile(file);
+          break;
+        }
+      }
+    }
+  };
 
   const handleCopyText = (text: string, type: 'phone' | 'address', e: React.MouseEvent) => {
     e.stopPropagation();
@@ -569,7 +616,7 @@ The Broomies Team`;
           </div>
 
           {/* Customer Cake Photo Satisfaction Section */}
-          <div className="p-4 rounded-2xl bg-[#090b16] border border-indigo-950 space-y-3">
+          <div onPaste={handleCertPaste} className="p-4 rounded-2xl bg-[#090b16] border border-indigo-950 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
                 Customer Cake Photo Satisfaction
@@ -582,6 +629,7 @@ The Broomies Team`;
                     updateOrder(order.id, {
                       customer_satisfaction: null,
                       customer_satisfaction_note: '',
+                      customer_satisfaction_screenshot: '',
                       customer_satisfaction_at: null,
                       customer_satisfaction_by: null
                     });
@@ -637,6 +685,95 @@ The Broomies Team`;
                 <span>{order.customer_satisfaction === 'changes_requested' ? '⚠ Wants Some Changes' : 'Wants Some Changes'}</span>
               </button>
             </div>
+
+            {order.customer_satisfaction === 'satisfied' && (
+              <div
+                tabIndex={0}
+                onPaste={handleCertPaste}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const f = e.dataTransfer?.files?.[0];
+                  if (f && f.type.startsWith('image/')) handleAttachCertFile(f);
+                }}
+                className="rounded-xl border border-dashed border-emerald-500/50 bg-[#071813]/90 p-3 focus:outline-none focus:ring-2 focus:ring-emerald-400/70"
+              >
+                <input
+                  ref={certInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleAttachCertFile(f);
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+                {certScreenshot ? (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                    <img
+                      src={certScreenshot}
+                      alt="Certified Screenshot"
+                      referrerPolicy="no-referrer"
+                      className="w-20 h-20 rounded-xl object-cover border border-emerald-400/60 bg-black shrink-0"
+                    />
+                    <div className="flex-1 space-y-1.5">
+                      <div className="text-xs font-black text-emerald-300">
+                        ✓ Certified Screenshot Attached
+                      </div>
+                      <div className="text-[11px] text-emerald-200/70">
+                        Press <span className="font-mono font-bold text-emerald-200">Ctrl+V</span> to replace or select a new file
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => certInputRef.current?.click()}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Upload className="w-3 h-3" />
+                          <span>Select</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateOrder(order.id, { customer_satisfaction_screenshot: '' })}
+                          className="px-2.5 py-1 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Remove</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <ClipboardPaste className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <div>
+                        <div className="text-xs font-extrabold text-emerald-200">
+                          {isUploadingCert ? 'Attaching screenshot...' : 'Attach Certified Screenshot'}
+                        </div>
+                        <div className="text-[11px] text-emerald-300/75">
+                          Click here & press <span className="font-mono font-bold text-emerald-200">Ctrl+V</span> to paste or select
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isUploadingCert}
+                      onClick={() => certInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black inline-flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Select</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {order.customer_satisfaction === 'changes_requested' && (
               <div className="flex items-center gap-2">

@@ -21,8 +21,11 @@ import {
   RefreshCw,
   Check,
   ThumbsUp,
-  MessageSquareWarning
+  MessageSquareWarning,
+  ClipboardPaste,
+  Trash2
 } from 'lucide-react';
+import { compressImage } from '../lib/imageCompressor';
 import {
   getCountdownInfo,
   getDeliveryTimeInfo,
@@ -50,9 +53,53 @@ const CakeFeedbackBar: React.FC<{
   onNotify: (msg: string) => void;
 }> = ({ order, actorName, onUpdate, onNotify }) => {
   const [noteInput, setNoteInput] = useState(order.customer_satisfaction_note || '');
+  const [isUploadingScreenshot, setIsUploadingScreenshot] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   useEffect(() => {
     setNoteInput(order.customer_satisfaction_note || '');
   }, [order.customer_satisfaction_note]);
+
+  const certScreenshot = order.customer_satisfaction_screenshot && !order.customer_satisfaction_screenshot.startsWith('[')
+    ? order.customer_satisfaction_screenshot
+    : '';
+
+  const attachScreenshotFile = async (file: File) => {
+    if (!file || !file.type.startsWith('image/')) return;
+    setIsUploadingScreenshot(true);
+    try {
+      const compressed = await compressImage(file, 900, 0.75);
+      onUpdate(order.id, {
+        customer_satisfaction: 'satisfied',
+        customer_satisfaction_note: '',
+        customer_satisfaction_screenshot: compressed,
+        customer_satisfaction_at: new Date().toISOString(),
+        customer_satisfaction_by: actorName
+      });
+      onNotify(`📸 Certified screenshot attached to Order #${order.order_number}!`);
+    } catch {
+      onNotify(`⚠️ Failed to attach screenshot for Order #${order.order_number}`);
+    } finally {
+      setIsUploadingScreenshot(false);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    if (order.customer_satisfaction !== 'satisfied') return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type.startsWith('image/')) {
+        const file = items[i].getAsFile();
+        if (file) {
+          e.preventDefault();
+          e.stopPropagation();
+          attachScreenshotFile(file);
+          break;
+        }
+      }
+    }
+  };
 
   const markStatus = (status: 'satisfied' | 'changes_requested') => {
     const nowIso = new Date().toISOString();
@@ -61,6 +108,7 @@ const CakeFeedbackBar: React.FC<{
         onUpdate(order.id, {
           customer_satisfaction: null,
           customer_satisfaction_note: '',
+          customer_satisfaction_screenshot: '',
           customer_satisfaction_at: null,
           customer_satisfaction_by: null
         });
@@ -98,7 +146,7 @@ const CakeFeedbackBar: React.FC<{
   };
 
   return (
-    <div className="bg-[#0b0918] border border-indigo-950 rounded-xl p-2.5 space-y-2">
+    <div onPaste={handlePaste} className="bg-[#0b0918] border border-indigo-950 rounded-xl p-2.5 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
           Customer Cake Photo Feedback:
@@ -111,6 +159,7 @@ const CakeFeedbackBar: React.FC<{
               onUpdate(order.id, {
                 customer_satisfaction: null,
                 customer_satisfaction_note: '',
+                customer_satisfaction_screenshot: '',
                 customer_satisfaction_at: null,
                 customer_satisfaction_by: null
               });
@@ -150,6 +199,94 @@ const CakeFeedbackBar: React.FC<{
           </span>
         </button>
       </div>
+
+      {order.customer_satisfaction === 'satisfied' && (
+        <div
+          tabIndex={0}
+          onPaste={handlePaste}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const f = e.dataTransfer?.files?.[0];
+            if (f && f.type.startsWith('image/')) attachScreenshotFile(f);
+          }}
+          className="rounded-lg border border-dashed border-emerald-500/50 bg-[#071813]/90 p-2 focus:outline-none focus:ring-2 focus:ring-emerald-400/70"
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) attachScreenshotFile(f);
+              e.target.value = '';
+            }}
+            className="hidden"
+          />
+          {certScreenshot ? (
+            <div className="flex items-center gap-2.5">
+              <img
+                src={certScreenshot}
+                alt="Certified Screenshot"
+                referrerPolicy="no-referrer"
+                className="w-11 h-11 rounded-lg object-cover border border-emerald-400/60 shrink-0"
+              />
+              <div className="flex-1 min-w-0 space-y-1">
+                <div className="text-[10px] font-black uppercase text-emerald-300 truncate">
+                  ✓ Certified Screenshot
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-2 py-0.5 rounded bg-emerald-900/70 hover:bg-emerald-800 border border-emerald-500/40 text-emerald-200 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Upload className="w-2.5 h-2.5" />
+                    <span>Select</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdate(order.id, { customer_satisfaction_screenshot: '' })}
+                    className="px-2 py-0.5 rounded bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-2.5 h-2.5" />
+                    <span>Remove</span>
+                  </button>
+                  <span className="text-[9px] text-emerald-400/75 font-mono">or Ctrl+V</span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ClipboardPaste className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-[10px] font-extrabold text-emerald-200 truncate">
+                    {isUploadingScreenshot ? 'Attaching screenshot...' : 'Attach Certified Screenshot'}
+                  </div>
+                  <div className="text-[9px] text-emerald-300/75 truncate">
+                    Click here & press <span className="font-mono font-bold text-emerald-200">Ctrl+V</span> to paste or select
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isUploadingScreenshot}
+                onClick={() => fileInputRef.current?.click()}
+                className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <Upload className="w-3 h-3" />
+                <span>Select</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {order.customer_satisfaction === 'changes_requested' && (
         <div className="flex items-center gap-1.5">
           <input
