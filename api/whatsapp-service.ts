@@ -1,3 +1,4 @@
+import os from 'os';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
@@ -52,6 +53,8 @@ let shouldReconnect = true;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let conflictRetryCount = 0;
 let auth401RetryCount = 0;
+let version405RetryCount = 0;
+let socketGeneration = 0;
 let autoReconnectHaltedByPhone = false;
 let lastSocketActivityAt = 0;
 const revokedMeIds = new Set<string>();
@@ -62,14 +65,15 @@ let lastPeerProbeAt = 0;
 let peerProbeInFlight: Promise<boolean> | null = null;
 let triggeredPeerCloudBackupOnce = false;
 
-const sessionDir = path.join(process.cwd(), '.data', 'wa_session');
-const backupCredsPath = path.join(process.cwd(), '.data', 'wa_session_backup.json');
-const versionCachePath = path.join(process.cwd(), '.data', 'wa_version.json');
+const runtimeDataDir = path.join(os.tmpdir(), 'broomies-oms-data');
+const sessionDir = path.join(runtimeDataDir, 'wa_session');
+const backupCredsPath = path.join(runtimeDataDir, 'wa_session_backup.json');
+const versionCachePath = path.join(runtimeDataDir, 'wa_version.json');
 const CLOUD_SESSION_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_cloud_session.json';
 const CLOUD_SESSION_ARCHIVE_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_cloud_session_archive.json';
 const CLOUD_LEADER_URL = 'https://broms-734a5-default-rtdb.asia-southeast1.firebasedatabase.app/broomies_config/wa_live_leader.json';
 const LEADER_TTL_MS = 60000;
-const DEFAULT_WA_VERSION: [number, number, number] = [2, 3000, 1043857760];
+const DEFAULT_WA_VERSION: [number, number, number] = [2, 3000, 1056665813];
 
 let cloudBackupTimer: NodeJS.Timeout | null = null;
 let lastFirestoreLeaderKey = '';
@@ -712,7 +716,7 @@ export function backupCreds(): void {
       if (raw && raw.length > 200) {
         const parsed = JSON.parse(raw);
         if (isValidPairedCreds(parsed)) {
-          const backupDir = path.join(process.cwd(), '.data');
+          const backupDir = path.dirname(backupCredsPath);
           if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
           fs.writeFileSync(backupCredsPath, raw, 'utf-8');
         }
@@ -767,6 +771,17 @@ function cleanupExistingSocket() {
   state.isSocketHolder = false;
 }
 
+async function wipeCloudCredentials(): Promise<void> {
+  try {
+    await Promise.allSettled([
+      fetch(CLOUD_SESSION_URL, { method: 'DELETE' }),
+      fetch(CLOUD_SESSION_ARCHIVE_URL, { method: 'DELETE' }),
+      fetch(CLOUD_LEADER_URL, { method: 'DELETE' }),
+      firestoreCloudHooks.clearSession ? firestoreCloudHooks.clearSession() : Promise.resolve()
+    ]);
+  } catch {}
+}
+
 // IMPORTANT: Never delete cloud credentials on transient 401/440 errors!
 // Cloud credentials are ONLY deleted when includeCloud === true (explicit user Unlink button).
 function wipeDeadCredentials(includeCloud = false) {
@@ -782,14 +797,7 @@ function wipeDeadCredentials(includeCloud = false) {
   } catch {}
 
   if (includeCloud) {
-    try {
-      fetch(CLOUD_SESSION_URL, { method: 'DELETE' }).catch(() => {});
-      fetch(CLOUD_SESSION_ARCHIVE_URL, { method: 'DELETE' }).catch(() => {});
-      fetch(CLOUD_LEADER_URL, { method: 'DELETE' }).catch(() => {});
-      if (firestoreCloudHooks.clearSession) {
-        firestoreCloudHooks.clearSession().catch(() => {});
-      }
-    } catch {}
+    wipeCloudCredentials().catch(() => {});
   }
 }
 
@@ -838,6 +846,7 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
   }
 
   const runStart = async (): Promise<WAEngineState> => {
+    const myGen = ++socketGeneration;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -853,6 +862,7 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
       if (forceNewSession) {
         conflictRetryCount = 0;
         auth401RetryCount = 0;
+        version405RetryCount = 0;
         activePeerUrl = null;
         state.activePeerUrl = null;
         // Only clear local directory so a fresh QR/pairing starts; keep cloud until explicit Unlink or new pair overwrites it
@@ -910,6 +920,10 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
         } catch {}
       }
 
+      if (myGen !== socketGeneration) {
+        return getEngineState();
+      }
+
       if (!fs.existsSync(sessionDir)) {
         fs.mkdirSync(sessionDir, { recursive: true });
       }
@@ -928,25 +942,45 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
       const baileys = await import('@whiskeysockets/baileys');
       const makeWASocket = baileys.default || baileys.makeWASocket;
-      const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = baileys as any;
+      const {
+        useMultiFileAuthState,
+        DisconnectReason,
+        fetchLatestWaWebVersion,
+        fetchLatestBaileysVersion,
+        makeCacheableSignalKeyStore,
+        Browsers
+      } = baileys as any;
 
       const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
       const silentLogger = pino({ level: 'silent' });
 
+      // Always prefer live WhatsApp Web version (fetchLatestWaWebVersion) so WA never rejects with 405
       let version: [number, number, number] = [...DEFAULT_WA_VERSION];
       try {
         if (fs.existsSync(versionCachePath)) {
           const cachedV = JSON.parse(fs.readFileSync(versionCachePath, 'utf-8'));
-          if (Array.isArray(cachedV?.version) && cachedV.version.length === 3) {
+          if (
+            Array.isArray(cachedV?.version) &&
+            cachedV.version.length === 3 &&
+            Number(cachedV.version[2]) >= DEFAULT_WA_VERSION[2] &&
+            Date.now() - Number(cachedV?.updatedAt || 0) < 12 * 60 * 60 * 1000
+          ) {
             version = cachedV.version as [number, number, number];
           }
         }
       } catch {}
       try {
-        const vPromise = fetchLatestBaileysVersion();
+        const fetcher = typeof fetchLatestWaWebVersion === 'function'
+          ? () => fetchLatestWaWebVersion({})
+          : () => fetchLatestBaileysVersion();
         const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000));
-        const vData: any = await Promise.race([vPromise, timeoutPromise]);
-        if (vData?.version && Array.isArray(vData.version) && vData.version.length === 3) {
+        const vData: any = await Promise.race([fetcher(), timeoutPromise]);
+        if (
+          vData?.version &&
+          Array.isArray(vData.version) &&
+          vData.version.length === 3 &&
+          Number(vData.version[2]) >= DEFAULT_WA_VERSION[2]
+        ) {
           version = vData.version as [number, number, number];
           try {
             const dataDir = path.dirname(versionCachePath);
@@ -956,6 +990,10 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
         }
       } catch {}
 
+      if (myGen !== socketGeneration) {
+        return getEngineState();
+      }
+
       const authPayload = typeof makeCacheableSignalKeyStore === 'function'
         ? {
             creds: authState.creds,
@@ -963,12 +1001,17 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
           }
         : authState;
 
+      const browserTuple =
+        Browsers && typeof Browsers.ubuntu === 'function'
+          ? Browsers.ubuntu('Chrome')
+          : (['Ubuntu', 'Chrome', '20.0.04'] as [string, string, string]);
+
       const sock = makeWASocket({
         version,
         auth: authPayload,
         logger: silentLogger,
         printQRInTerminal: false,
-        browser: ['Broomies OMS', 'Chrome', '122.0.0'],
+        browser: browserTuple,
         syncFullHistory: false,
         markOnlineOnConnect: true,
         generateHighQualityLinkPreview: false,
@@ -983,6 +1026,7 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
       // Credentials update handler (backup both QR-linked and pairing-code-linked sessions cleanly)
       sock.ev.on('creds.update', async () => {
+        if (myGen !== socketGeneration) return;
         try {
           lastSocketActivityAt = Date.now();
           await saveCreds();
@@ -1001,6 +1045,7 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
       // Connection update handler
       sock.ev.on('connection.update', async (update: any) => {
+        if (myGen !== socketGeneration) return;
         lastSocketActivityAt = Date.now();
         const { connection, lastDisconnect, qr } = update;
 
@@ -1127,6 +1172,28 @@ export async function startWhatsAppEngine(forceNewSession = false): Promise<WAEn
 
           console.log(`WhatsApp connection closed. Status Code: ${statusCode}`);
 
+          if (statusCode === 405) {
+            try {
+              if (fs.existsSync(versionCachePath)) fs.unlinkSync(versionCachePath);
+            } catch {}
+            cleanupExistingSocket();
+            state.connected = false;
+            state.qrCode = null;
+            state.qrRaw = null;
+            if (shouldReconnect && version405RetryCount < 2) {
+              version405RetryCount++;
+              state.sessionState = 'connecting';
+              if (reconnectTimer) clearTimeout(reconnectTimer);
+              reconnectTimer = setTimeout(() => {
+                startWhatsAppEngine(forceNewSession && !hasExistingSession()).catch(() => {});
+              }, 1500);
+            } else {
+              state.sessionState = 'disconnected';
+              state.lastError = 'WhatsApp rejected handshake (405). Click Generate QR Code again to retry.';
+            }
+            return;
+          }
+
           if (isRestartRequired) {
             if (reconnectTimer) clearTimeout(reconnectTimer);
             reconnectTimer = setTimeout(() => {
@@ -1203,9 +1270,16 @@ export async function requestWhatsAppPairingCode(phoneNumberInput: string): Prom
       return { success: false, error: 'Please enter a valid 10-digit WhatsApp mobile number.' };
     }
 
-    if (!socketInstance || state.connected) {
+    if (!socketInstance || state.connected || state.sessionState !== 'pairing') {
       await startWhatsAppEngine(true);
-      await new Promise((r) => setTimeout(r, 2000));
+      // Wait up to 6s for the fresh socket to reach pairing/open state before calling requestPairingCode
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline) {
+        if (socketInstance && (state.qrRaw || isSocketWsAlive(socketInstance))) {
+          if (state.qrRaw) break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
 
     if (socketInstance && typeof socketInstance.requestPairingCode === 'function') {
@@ -1213,6 +1287,7 @@ export async function requestWhatsAppPairingCode(phoneNumberInput: string): Prom
       const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
       state.pairingCode = formattedCode;
       state.sessionState = 'pairing';
+      state.lastError = null;
       return { success: true, pairingCode: formattedCode };
     }
     return { success: false, error: 'Socket is initializing, please try again in 2 seconds or use QR Code.' };
@@ -1223,34 +1298,63 @@ export async function requestWhatsAppPairingCode(phoneNumberInput: string): Prom
 
 // Disconnect and wipe credentials (including Cloud) ONLY when explicitly requested by user
 export async function disconnectWhatsAppEngine(): Promise<WAEngineState> {
+  socketGeneration++;
   shouldReconnect = false;
+  autoReconnectHaltedByPhone = true;
+
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  if (cloudBackupTimer) {
+    clearTimeout(cloudBackupTimer);
+    cloudBackupTimer = null;
+  }
 
-  // If currently mirroring an external live peer, ask it to unlink too
+  const currentMeId = getCurrentLocalMeId();
+  if (currentMeId) {
+    revokedMeIds.add(currentMeId);
+  }
+
+  // If currently mirroring an external live peer, ask it to unlink too (with timeout)
   const peerToDisconnect = activePeerUrl;
   if (peerToDisconnect && state.alreadyLinkedOnOtherDevice) {
     try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 3000);
       await fetch(`${peerToDisconnect}/api/whatsapp/disconnect`, {
         method: 'POST',
-        headers: { 'x-wa-peer-probe': '1', 'x-wa-probe-instance': SELF_INSTANCE_ID }
-      }).catch(() => {});
+        headers: { 'x-wa-peer-probe': '1', 'x-wa-probe-instance': SELF_INSTANCE_ID },
+        signal: controller.signal
+      }).finally(() => clearTimeout(t));
     } catch {}
   }
 
+  // Safely log out socket with 3s timeout so half-open sockets never hang logout
   if (socketInstance) {
-    try {
-      await socketInstance.logout();
-    } catch {}
+    const sockToClose = socketInstance;
+    if (state.connected && isSocketWsAlive(sockToClose)) {
+      try {
+        await Promise.race([
+          sockToClose.logout(),
+          new Promise((resolve) => setTimeout(resolve, 3000))
+        ]);
+      } catch {}
+    }
     cleanupExistingSocket();
   }
 
-  await publishLeaderLease(false).catch(() => {});
-  wipeDeadCredentials(true);
+  // Wipe local credentials AND await cloud deletion BEFORE returning so status polling never resurrects old session
+  wipeDeadCredentials(false);
+  await Promise.allSettled([
+    publishLeaderLease(false),
+    wipeCloudCredentials()
+  ]);
 
   activePeerUrl = null;
+  lastPeerProbeAt = Date.now();
+  lastBackedUpSessionDigest = '';
+  lastFirestoreLeaderKey = '';
   state.activePeerUrl = null;
   state.connected = false;
   state.alreadyLinkedOnOtherDevice = false;

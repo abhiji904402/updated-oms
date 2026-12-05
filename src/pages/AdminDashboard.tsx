@@ -246,7 +246,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             orderNumber: ord.order_number,
             customerName: ord.customer_name,
             orderId: ord.id,
-            type: 'reminder'
+            type: 'reminder',
+            orderData: {
+              order_number: ord.order_number,
+              customer_name: ord.customer_name,
+              item_type: ord.item_type,
+              quantity: ord.quantity,
+              total_amount: ord.total_amount,
+              advance_amount: ord.advance_amount,
+              remaining_balance: ord.remaining_balance,
+              payment_type: ord.payment_type,
+              outlet: ord.outlet
+            }
           })
         });
         sent++;

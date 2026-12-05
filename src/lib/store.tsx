@@ -39,7 +39,25 @@ export const DEFAULT_OUTLET_LOCATIONS: OutletLocation[] = [
 ];
 import { INITIAL_ORDERS, INITIAL_DELIVERY_PARTNERS, INITIAL_SHEET_CONFIG, INITIAL_ALERTS } from '../data/mockData';
 import { idbSet, idbGet } from './idb';
-import { db, collection, doc, onSnapshot, setDoc, deleteDoc, writeBatch, getDocs, disableNetwork, query, where, subscribeCollectionDeltas } from './firebase';
+import {
+  db,
+  collection,
+  doc,
+  onSnapshot,
+  setDoc,
+  deleteDoc,
+  writeBatch,
+  getDocs,
+  disableNetwork,
+  query,
+  where,
+  subscribeCollectionDeltas,
+  subscribeLiveEvents,
+  fetchSingleDocFromRtdb,
+  ensureRtdbOnline,
+  CLIENT_TAB_ID,
+  LiveSyncEvent
+} from './firebase';
 
 export interface AuthPasswords {
   admin: string;
@@ -600,7 +618,21 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deletedOrderIdsRef = useRef<Set<string>>(new Set());
   const recentLocalMutationTimesRef = useRef<Map<string, number>>(new Map());
+  const lastServerSyncMsRef = useRef<number>(Date.now());
+  const isDeltaSyncInFlightRef = useRef<boolean>(false);
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
   const waStatusCacheRef = useRef<{ fetchedAt: number; data: any | null }>({ fetchedAt: 0, data: null });
+
+  const normalizeClearedOrderFields = (ord: Order): Order => {
+    if ((ord.customer_satisfaction as any) === '') {
+      return {
+        ...ord,
+        customer_satisfaction: null,
+        customer_satisfaction_screenshot: ord.customer_satisfaction_screenshot || ''
+      };
+    }
+    return ord;
+  };
 
   // Deduplicate and merge orders by unique ID and order_number cleanly while preserving object references for unchanged orders
   const mergeAndDeduplicateOrders = (currentList: Order[], incomingList: Order[], isFullSync: boolean = false): Order[] => {
@@ -608,22 +640,33 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const omsMap = new Map<number, Order>(); // By OMS number to prevent duplicate display
     const deletedSet = deletedOrderIdsRef.current;
 
-    const chooseBestOrder = (existing: Order, incoming: Order): Order => {
+    const chooseBestOrder = (existing: Order, rawIncoming: Order): Order => {
+      const incoming = normalizeClearedOrderFields(rawIncoming);
       if (isOrderEquivalent(existing, incoming)) {
         return existing;
       }
 
-      const bestItemImg = pickBestClientImage(incoming.item_image_url, existing.item_image_url);
-      const bestDelivImg = pickBestClientImage(incoming.delivery_photo_url, existing.delivery_photo_url);
-      const bestCertImg = incoming.customer_satisfaction === null || incoming.customer_satisfaction_screenshot === ''
-        ? ''
-        : pickBestClientImage(incoming.customer_satisfaction_screenshot, existing.customer_satisfaction_screenshot);
-
-      // 1. If one is delivered and the other is not, NEVER revert delivered unless the incoming update is an explicit cancellation
       const existingTime = new Date(existing.updated_at || existing.created_at || 0).getTime();
       const incomingTime = new Date(incoming.updated_at || incoming.created_at || 0).getTime();
+      const incomingIsNewer = incomingTime > existingTime;
+      const incomingIsSameOrNewer = incomingTime >= existingTime;
 
-      if (incoming.status === 'delivered' && existing.status !== 'delivered') {
+      const bestItemImg = pickBestClientImage(incoming.item_image_url, existing.item_image_url);
+      const bestDelivImg = pickBestClientImage(incoming.delivery_photo_url, existing.delivery_photo_url);
+      const certExplicitlyCleared =
+        incomingIsSameOrNewer &&
+        (incoming.customer_satisfaction === null ||
+          (incoming.customer_satisfaction as any) === '' ||
+          incoming.customer_satisfaction_screenshot === '');
+      const bestCertImg = certExplicitlyCleared
+        ? ''
+        : pickBestClientImage(
+            incomingIsSameOrNewer ? incoming.customer_satisfaction_screenshot : existing.customer_satisfaction_screenshot,
+            incomingIsSameOrNewer ? existing.customer_satisfaction_screenshot : incoming.customer_satisfaction_screenshot
+          );
+
+      // Protect delivered status against stale older snapshots, but ALWAYS honor newer explicit updates across devices
+      if (incoming.status === 'delivered' && existing.status !== 'delivered' && incomingIsSameOrNewer) {
         const isConfPending = incoming.delivery_confirmation_pending !== undefined
           ? Boolean(incoming.delivery_confirmation_pending)
           : (existing.delivery_confirmation_pending !== undefined ? Boolean(existing.delivery_confirmation_pending) : false);
@@ -640,18 +683,21 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         return isOrderEquivalent(existing, merged) ? existing : merged;
       }
+
       if (existing.status === 'delivered' && incoming.status !== 'delivered') {
-        // Protect delivered status: never revert to pending/processing/out_for_delivery
-        if (incoming.status === 'cancelled') {
-          return {
+        // Honor explicit newer status change (cancelled, pending, out_for_delivery, etc.) from another device
+        if (incoming.status === 'cancelled' || incomingIsNewer) {
+          const merged: Order = {
             ...existing,
             ...incoming,
             item_image_url: bestItemImg,
             delivery_photo_url: bestDelivImg,
             customer_satisfaction_screenshot: bestCertImg,
-            status: 'cancelled'
+            status: incoming.status
           };
+          return isOrderEquivalent(existing, merged) ? existing : merged;
         }
+        // Reject stale older snapshot trying to revert delivered
         const isConfPending = existing.delivery_confirmation_pending !== undefined
           ? Boolean(existing.delivery_confirmation_pending)
           : (incoming.delivery_confirmation_pending !== undefined ? Boolean(incoming.delivery_confirmation_pending) : false);
@@ -669,7 +715,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return isOrderEquivalent(existing, merged) ? existing : merged;
       }
 
-      const candidate: Order = incomingTime >= existingTime
+      const candidate: Order = incomingIsSameOrNewer
         ? { ...existing, ...incoming, item_image_url: bestItemImg, delivery_photo_url: bestDelivImg, customer_satisfaction_screenshot: bestCertImg }
         : { ...incoming, ...existing, item_image_url: bestItemImg, delivery_photo_url: bestDelivImg, customer_satisfaction_screenshot: bestCertImg };
       return isOrderEquivalent(existing, candidate) ? existing : candidate;
@@ -768,8 +814,18 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const hasAutoSyncedLocalOrdersRef = useRef(false);
 
-  // Synchronize mutations to local server RAM & SSE broadcast
+  // Synchronize mutations to local server RAM, SSE broadcast, & instant same-browser BroadcastChannel
   const syncOrderToBackend = useCallback((id: string, orderData: Partial<Order> | null, method: 'POST' | 'DELETE' = 'POST') => {
+    try {
+      broadcastChannelRef.current?.postMessage({
+        type: 'order_mutation',
+        sender: CLIENT_TAB_ID,
+        action: method === 'DELETE' ? 'delete' : 'set',
+        id,
+        data: orderData
+      });
+    } catch {}
+
     if (method === 'DELETE') {
       fetch(`/api/orders/${id}`, { method: 'DELETE' }).catch(() => {});
     } else if (orderData) {
@@ -797,13 +853,16 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!res.ok) return false;
       const data = await res.json();
       waStatusCacheRef.current = { fetchedAt: Date.now(), data };
-      const connected = Boolean(data.connected && data.phoneNumber);
+      const connected = Boolean(
+        data.connected &&
+        (data.apiConnected || data.phoneNumber || (data.gatewayType && data.gatewayType !== 'none' && data.gatewayType !== 'in_house_qr'))
+      );
       const isReconnecting = Boolean(!connected && data.hasExistingSession && data.sessionState === 'connecting');
 
       if (connected) {
         setIsWhatsAppConnected(true);
         safeLocalStorageSet('broomies_wa_connected_v1', 'true');
-        safeLocalStorageSet('broomies_wa_phone_v1', data.phoneNumber);
+        safeLocalStorageSet('broomies_wa_phone_v1', data.phoneNumber || 'WhatsApp API');
       } else if (isReconnecting) {
         // Server has saved session and is waking socket up after idle/restart — keep optimistic state & retry soon
         if (data.savedPhoneNumber || data.phoneNumber) {
@@ -815,7 +874,10 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             .then((next) => {
               if (!next) return;
               waStatusCacheRef.current = { fetchedAt: Date.now(), data: next };
-              const nextConnected = Boolean(next.connected && next.phoneNumber);
+              const nextConnected = Boolean(
+                next.connected &&
+                (next.apiConnected || next.phoneNumber || (next.gatewayType && next.gatewayType !== 'none' && next.gatewayType !== 'in_house_qr'))
+              );
               setIsWhatsAppConnected(nextConnected);
               setPendingWhatsAppCount(next.pendingQueueCount || 0);
               safeLocalStorageSet('broomies_wa_connected_v1', nextConnected ? 'true' : 'false');
@@ -886,7 +948,10 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         waStatusCacheRef.current = { fetchedAt: Date.now(), data: statusData };
       }
 
-      const isLinked = Boolean(statusData.connected && statusData.phoneNumber);
+      const isLinked = Boolean(
+        statusData.connected &&
+        (statusData.apiConnected || statusData.phoneNumber || (statusData.gatewayType && statusData.gatewayType !== 'none' && statusData.gatewayType !== 'in_house_qr'))
+      );
       setIsWhatsAppConnected(isLinked);
       setPendingWhatsAppCount(statusData.pendingQueueCount || 0);
       safeLocalStorageSet('broomies_wa_connected_v1', isLinked ? 'true' : 'false');
@@ -949,7 +1014,23 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           orderNumber: order.order_number,
           customerName: order.customer_name,
           orderId: order.id,
-          type
+          type,
+          orderData: {
+            order_number: order.order_number,
+            customer_name: order.customer_name,
+            items: itemDetails,
+            item_type: order.item_type,
+            quantity: order.quantity,
+            total_amount: totalVal,
+            advance_amount: advanceVal,
+            remaining_balance: remainingVal,
+            payment_type: order.payment_type,
+            delivery_date: order.delivery_date || order.order_date,
+            delivery_time_expected: order.delivery_time_expected || order.order_time,
+            delivery_partner: riderName,
+            otp: order.otp,
+            outlet: order.outlet
+          }
         })
       });
 
@@ -1023,6 +1104,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (!isMounted) return;
             setLoadingProgress(95);
             if (apiOrders && Array.isArray(apiOrders)) {
+              lastServerSyncMsRef.current = Date.now();
               setLoadingMessage(`Synced ${apiOrders.length} live orders successfully!`);
               setOrders((current) => {
                 const merged = mergeAndDeduplicateOrders(current || [], apiOrders, true);
@@ -1069,15 +1151,196 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Real-Time Server-Sent Events (SSE) Stream (< 10ms push)
+  // Shared conflict-free real-time order upsert/delete helpers (used by SSE, RTDB live_events, and BroadcastChannel)
+  const applyIncomingOrderMutation = useCallback((rawOrder: Order) => {
+    if (!rawOrder || !rawOrder.id) return;
+    if (deletedOrderIdsRef.current.has(rawOrder.id)) return;
+    const updatedOrder = normalizeClearedOrderFields(rawOrder);
+    lastServerSyncMsRef.current = Math.max(lastServerSyncMsRef.current, Date.now());
+
+    setOrders((prev) => {
+      const targetNum = Number(updatedOrder.order_number) || 0;
+      let didChange = false;
+      let foundMatch = false;
+      const next = prev.map((o) => {
+        if (o.id === updatedOrder.id || (targetNum > 0 && Number(o.order_number) === targetNum)) {
+          foundMatch = true;
+          const existingTime = new Date(o.updated_at || o.created_at || 0).getTime();
+          const incomingTime = new Date(updatedOrder.updated_at || updatedOrder.created_at || 0).getTime();
+          const incomingIsNewer = incomingTime > existingTime;
+          const incomingIsSameOrNewer = incomingTime >= existingTime;
+
+          // Ignore strictly older snapshots overwriting newer local/remote state
+          if (!incomingIsSameOrNewer && existingTime > 0 && incomingTime > 0) {
+            return o;
+          }
+
+          const bestItemImg = pickBestClientImage(updatedOrder.item_image_url, o.item_image_url);
+          const bestDelivImg = pickBestClientImage(updatedOrder.delivery_photo_url, o.delivery_photo_url);
+          const certCleared =
+            updatedOrder.customer_satisfaction === null ||
+            (updatedOrder.customer_satisfaction as any) === '' ||
+            updatedOrder.customer_satisfaction_screenshot === '';
+          const bestCertImg = certCleared
+            ? ''
+            : pickBestClientImage(updatedOrder.customer_satisfaction_screenshot, o.customer_satisfaction_screenshot);
+
+          let candidate: Order;
+          if (o.status === 'delivered' && updatedOrder.status !== 'delivered' && updatedOrder.status !== 'cancelled' && !incomingIsNewer) {
+            candidate = {
+              ...o,
+              ...updatedOrder,
+              item_image_url: bestItemImg,
+              delivery_photo_url: bestDelivImg,
+              customer_satisfaction_screenshot: bestCertImg,
+              status: 'delivered' as OrderStatus,
+              rider_delivered: true,
+              delivery_confirmation_pending: updatedOrder.delivery_confirmation_pending !== undefined
+                ? Boolean(updatedOrder.delivery_confirmation_pending)
+                : Boolean(o.delivery_confirmation_pending),
+              id: o.id
+            };
+          } else {
+            if (o.status !== 'delivered' && updatedOrder.status === 'delivered' && updatedOrder.delivery_confirmation_pending) {
+              playRiderDeliveredChime();
+            }
+            candidate = {
+              ...o,
+              ...updatedOrder,
+              item_image_url: bestItemImg,
+              delivery_photo_url: bestDelivImg,
+              customer_satisfaction_screenshot: bestCertImg,
+              id: o.id
+            };
+          }
+          if (isOrderEquivalent(o, candidate)) {
+            return o;
+          }
+          didChange = true;
+          return candidate;
+        }
+        return o;
+      });
+      if (foundMatch && !didChange) {
+        return prev;
+      }
+      // If this was a partial payload without basic fields for an unseen order, skip adding a broken stub
+      if (!foundMatch && !updatedOrder.order_number && !updatedOrder.customer_name) {
+        return prev;
+      }
+      const finalNext = foundMatch ? next : [updatedOrder, ...next];
+      if (!foundMatch) {
+        finalNext.sort((a, b) => (Number(b.order_number) || 0) - (Number(a.order_number) || 0));
+      }
+      ordersRef.current = finalNext;
+      scheduleAsyncOrderPersistence(finalNext);
+      return finalNext;
+    });
+  }, []);
+
+  const applyIncomingOrderDelete = useCallback((tombId?: string, tombNum?: number) => {
+    const cleanNum = Number(tombNum) || 0;
+    if (tombId) deletedOrderIdsRef.current.add(tombId);
+    if (!tombId && cleanNum <= 0) return;
+    setOrders((prev) => {
+      const filtered = prev.filter(
+        (o) => o.id !== tombId && !(cleanNum > 0 && Number(o.order_number) === cleanNum)
+      );
+      if (filtered.length === prev.length) return prev;
+      ordersRef.current = filtered;
+      scheduleAsyncOrderPersistence(filtered);
+      return filtered;
+    });
+  }, []);
+
+  // Incremental delta catch-up for 24x7 reliability across reconnects, mobile wake-ups, and strict networks
+  const syncMissedDeltas = useCallback(async (forceFull: boolean = false) => {
+    if (isDeltaSyncInFlightRef.current) return;
+    isDeltaSyncInFlightRef.current = true;
+    const syncStartedAt = Date.now();
+    try {
+      // 1. Check deletion tombstones first
+      const tombsRes = await fetch('/api/deleted_orders').catch(() => null);
+      if (tombsRes && tombsRes.ok) {
+        const tombs = await tombsRes.json();
+        if (Array.isArray(tombs) && tombs.length > 0) {
+          let hasNewTomb = false;
+          for (const t of tombs) {
+            if (t?.id && !deletedOrderIdsRef.current.has(t.id)) {
+              deletedOrderIdsRef.current.add(t.id);
+              hasNewTomb = true;
+            }
+          }
+          if (hasNewTomb) {
+            setOrders((prev) => {
+              const filtered = prev.filter((o) => !deletedOrderIdsRef.current.has(o.id));
+              if (filtered.length === prev.length) return prev;
+              ordersRef.current = filtered;
+              scheduleAsyncOrderPersistence(filtered);
+              return filtered;
+            });
+          }
+        }
+      }
+
+      // 2. Pull either full slim snapshot (after bulk import) or tiny delta (?since=...)
+      const sinceParam = Math.max(0, lastServerSyncMsRef.current - 5000);
+      const url = forceFull ? '/api/orders?slim=true' : `/api/orders?since=${sinceParam}&slim=true`;
+      const ordersRes = await fetch(url).catch(() => null);
+      if (ordersRes && ordersRes.ok) {
+        const deltaOrders: Order[] = await ordersRes.json();
+        if (Array.isArray(deltaOrders) && (deltaOrders.length > 0 || forceFull)) {
+          setOrders((current) => {
+            const merged = mergeAndDeduplicateOrders(current || [], deltaOrders, forceFull);
+            if (merged === current) return current;
+            ordersRef.current = merged;
+            scheduleAsyncOrderPersistence(merged);
+            return merged;
+          });
+        }
+        lastServerSyncMsRef.current = syncStartedAt;
+      }
+
+      // 3. On full sync, also refresh partners & outlets
+      if (forceFull) {
+        const [pRes, oRes] = await Promise.all([
+          fetch('/api/delivery_partners').catch(() => null),
+          fetch('/api/outlet_locations').catch(() => null)
+        ]);
+        if (pRes && pRes.ok) {
+          const pList = await pRes.json();
+          if (Array.isArray(pList) && pList.length > 0) setPartners(pList);
+        }
+        if (oRes && oRes.ok) {
+          const oList = await oRes.json();
+          if (Array.isArray(oList) && oList.length > 0) setOutletLocations(oList);
+        }
+      }
+    } catch (err) {
+      console.warn('[Delta Sync] warning:', err);
+    } finally {
+      isDeltaSyncInFlightRef.current = false;
+    }
+  }, []);
+
+  // Real-Time Server-Sent Events (SSE) Stream (< 10ms push) with auto-reconnect delta catch-up
   useEffect(() => {
     let eventSource: EventSource | null = null;
     let reconnectTimer: any = null;
     let waSyncDebounce: any = null;
+    let hasConnectedOnce = false;
 
     const connectSSE = () => {
       try {
         eventSource = new EventSource('/api/events');
+
+        eventSource.onopen = () => {
+          if (hasConnectedOnce) {
+            // Catch up any mutations that happened while SSE was disconnected
+            syncMissedDeltas(false);
+          }
+          hasConnectedOnce = true;
+        };
 
         eventSource.addEventListener('mutation', (e) => {
           try {
@@ -1090,97 +1353,14 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ordersRef.current = [];
                 scheduleAsyncOrderPersistence([]);
               } else if (mutation.action === 'delete') {
-                const tombId = mutation.id;
-                const tombNum = Number(mutation.data?.order_number) || 0;
-                if (tombId) deletedOrderIdsRef.current.add(tombId);
-                setOrders((prev) => {
-                  const filtered = prev.filter(
-                    (o) => o.id !== tombId && !(tombNum > 0 && Number(o.order_number) === tombNum)
-                  );
-                  if (filtered.length === prev.length) return prev;
-                  ordersRef.current = filtered;
-                  scheduleAsyncOrderPersistence(filtered);
-                  return filtered;
-                });
+                applyIncomingOrderDelete(mutation.id, Number(mutation.data?.order_number) || 0);
               } else if (mutation.action === 'set' || mutation.action === 'update') {
-                const updatedOrder: Order = mutation.data;
-                if (!updatedOrder || !updatedOrder.id) return;
-                if (deletedOrderIdsRef.current.has(updatedOrder.id)) return;
-                setOrders((prev) => {
-                  const targetNum = Number(updatedOrder.order_number) || 0;
-                  let didChange = false;
-                  let foundMatch = false;
-                  const next = prev.map((o) => {
-                    if (o.id === updatedOrder.id || (targetNum > 0 && Number(o.order_number) === targetNum)) {
-                      foundMatch = true;
-                      const bestItemImg = pickBestClientImage(updatedOrder.item_image_url, o.item_image_url);
-                      const bestDelivImg = pickBestClientImage(updatedOrder.delivery_photo_url, o.delivery_photo_url);
-                      const bestCertImg = updatedOrder.customer_satisfaction === null || updatedOrder.customer_satisfaction_screenshot === ''
-                        ? ''
-                        : pickBestClientImage(updatedOrder.customer_satisfaction_screenshot, o.customer_satisfaction_screenshot);
-                      let candidate: Order;
-                      if (o.status === 'delivered' && updatedOrder.status !== 'delivered' && updatedOrder.status !== 'cancelled') {
-                        candidate = {
-                          ...o,
-                          ...updatedOrder,
-                          item_image_url: bestItemImg,
-                          delivery_photo_url: bestDelivImg,
-                          customer_satisfaction_screenshot: bestCertImg,
-                          status: 'delivered' as OrderStatus,
-                          rider_delivered: true,
-                          delivery_confirmation_pending: updatedOrder.delivery_confirmation_pending !== undefined
-                            ? Boolean(updatedOrder.delivery_confirmation_pending)
-                            : Boolean(o.delivery_confirmation_pending),
-                          id: o.id
-                        };
-                      } else {
-                        if (o.status !== 'delivered' && updatedOrder.status === 'delivered' && updatedOrder.delivery_confirmation_pending) {
-                          playRiderDeliveredChime();
-                        }
-                        candidate = {
-                          ...o,
-                          ...updatedOrder,
-                          item_image_url: bestItemImg,
-                          delivery_photo_url: bestDelivImg,
-                          customer_satisfaction_screenshot: bestCertImg,
-                          id: o.id
-                        };
-                      }
-                      if (isOrderEquivalent(o, candidate)) {
-                        return o;
-                      }
-                      didChange = true;
-                      return candidate;
-                    }
-                    return o;
-                  });
-                  if (foundMatch && !didChange) {
-                    return prev;
-                  }
-                  const finalNext = foundMatch ? next : [updatedOrder, ...next];
-                  if (!foundMatch) {
-                    finalNext.sort((a, b) => (Number(b.order_number) || 0) - (Number(a.order_number) || 0));
-                  }
-                  ordersRef.current = finalNext;
-                  scheduleAsyncOrderPersistence(finalNext);
-                  return finalNext;
-                });
+                if (mutation.data && mutation.data.id) {
+                  applyIncomingOrderMutation(mutation.data as Order);
+                }
               }
             } else if (mutation.collection === 'deleted_orders') {
-              const tombId = mutation.id || mutation.data?.id;
-              const tombNum = Number(mutation.data?.order_number) || 0;
-              if (tombId) deletedOrderIdsRef.current.add(tombId);
-              if (tombId || tombNum > 0) {
-                setOrders((prev) => {
-                  const filtered = prev.filter(
-                    (o) => o.id !== tombId && !(tombNum > 0 && Number(o.order_number) === tombNum)
-                  );
-                  if (filtered.length === prev.length) return prev;
-                  ordersRef.current = filtered;
-                  scheduleAsyncOrderPersistence(filtered);
-                  return filtered;
-                });
-              }
+              applyIncomingOrderDelete(mutation.id || mutation.data?.id, Number(mutation.data?.order_number) || 0);
             } else if (mutation.collection === 'delivery_partners') {
               if (mutation.action === 'delete') {
                 setPartners((prev) => prev.filter((p) => p.id !== mutation.id));
@@ -1266,59 +1446,186 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clearTimeout(reconnectTimer);
       clearTimeout(waSyncDebounce);
     };
-  }, [checkWhatsAppStatus]);
+  }, [checkWhatsAppStatus, applyIncomingOrderMutation, applyIncomingOrderDelete, syncMissedDeltas]);
 
-  // Real-Time Incremental Firestore Delta Listener (Syncs adds, edits, & deletes in <100ms without downloading 109 MB RTDB tree)
+  // 24x7 Real-Time Multi-Device Firebase RTDB `live_events` Bus + BroadcastChannel + Wake-Up/Delta Failsafe
   useEffect(() => {
-    const unsubOrdersDelta = subscribeCollectionDeltas('orders', {
-      recentWindowHours: 48,
-      onAddOrUpdate: (id, incomingOrder) => {
-        if (!incomingOrder || deletedOrderIdsRef.current.has(id)) return;
-        const normalized: Order = { ...incomingOrder, id } as Order;
-        setOrders((prev) => {
-          const merged = mergeAndDeduplicateOrders(prev, [normalized], false);
-          if (merged === prev) return prev;
-          ordersRef.current = merged;
-          scheduleAsyncOrderPersistence(merged);
-          return merged;
-        });
+    let waSyncDebounce: any = null;
+
+    const handleLiveEvent = async (ev: LiveSyncEvent) => {
+      if (!ev || !ev.collection) return;
+
+      if (ev.collection === 'orders') {
+        if (ev.action === 'clear') {
+          setOrders([]);
+          ordersRef.current = [];
+          scheduleAsyncOrderPersistence([]);
+          return;
+        }
+        if (ev.action === 'delete') {
+          applyIncomingOrderDelete(ev.id, Number(ev.payload?.order_number) || 0);
+          return;
+        }
+        if (ev.id === '__bulk_sync__') {
+          syncMissedDeltas(true);
+          return;
+        }
+
+        // Apply compact payload immediately (<80ms) if it has order fields
+        const hasPayload = ev.payload && typeof ev.payload === 'object' && Object.keys(ev.payload).length > 0;
+        const alreadyExists = ordersRef.current.some((o) => o.id === ev.id);
+        if (hasPayload && (alreadyExists || (ev.payload as any).order_number || (ev.payload as any).customer_name)) {
+          applyIncomingOrderMutation({ ...(ev.payload as any), id: ev.id } as Order);
+        }
+
+        // If large image/screenshot was omitted from compact bus event OR this is an unseen partial update, fetch the single full doc directly from RTDB
+        if (ev.fetchFull || !hasPayload || (!alreadyExists && !(ev.payload as any)?.customer_name)) {
+          const fullDoc = await fetchSingleDocFromRtdb('orders', ev.id);
+          if (fullDoc && typeof fullDoc === 'object') {
+            applyIncomingOrderMutation({ ...fullDoc, id: ev.id } as Order);
+          }
+        }
+      } else if (ev.collection === 'deleted_orders') {
+        applyIncomingOrderDelete(ev.id, Number(ev.payload?.order_number) || 0);
+      } else if (ev.collection === 'delivery_partners') {
+        if (ev.action === 'delete') {
+          setPartners((prev) => prev.filter((p) => p.id !== ev.id));
+        } else if (ev.payload && ev.id) {
+          const partner = { ...ev.payload, id: ev.id } as DeliveryPartner;
+          setPartners((prev) => {
+            const idx = prev.findIndex((p) => p.id === partner.id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...partner };
+              return next;
+            }
+            return [...prev, partner];
+          });
+        }
+      } else if (ev.collection === 'outlet_locations') {
+        if (ev.payload && ev.id) {
+          const loc = { ...ev.payload, id: ev.id } as OutletLocation;
+          setOutletLocations((prev) => {
+            const idx = prev.findIndex((item) => item.id === loc.id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = { ...next[idx], ...loc };
+              return next;
+            }
+            return [...prev, loc];
+          });
+        }
+      } else if (ev.collection === 'system_settings') {
+        const docId = ev.id;
+        const payload = (ev.payload as any)?.data || ev.payload;
+        if (docId === 'passwords' && payload && payload.admin) {
+          setAuthPasswords((prev) => ({
+            admin: payload.admin || prev.admin,
+            manager: payload.manager || prev.manager || 'manager123',
+            outlets: { ...prev.outlets, ...(payload.outlets || {}) },
+            defaultOutletPassword: payload.defaultOutletPassword || prev.defaultOutletPassword,
+            partners: { ...prev.partners, ...(payload.partners || {}) },
+            defaultPartnerPassword: payload.defaultPartnerPassword || prev.defaultPartnerPassword
+          }));
+        } else if (docId === 'sheet_config' && payload) {
+          setSheetConfig((prev) => ({ ...prev, ...payload }));
+        } else if (docId === 'whatsapp_config' || docId === 'wa_live_leader' || docId === 'wa_cloud_session') {
+          clearTimeout(waSyncDebounce);
+          waSyncDebounce = setTimeout(() => {
+            checkWhatsAppStatus();
+          }, 400);
+        }
+      }
+    };
+
+    const unsubLiveEvents = subscribeLiveEvents({
+      onEvent: (ev) => {
+        handleLiveEvent(ev).catch(() => {});
       },
-      onRemove: (id) => {
-        deletedOrderIdsRef.current.add(id);
-        setOrders((prev) => {
-          const filtered = prev.filter((o) => o.id !== id);
-          if (filtered.length === prev.length) return prev;
-          ordersRef.current = filtered;
-          scheduleAsyncOrderPersistence(filtered);
-          return filtered;
-        });
+      onReconnect: () => {
+        syncMissedDeltas(false);
       },
       onError: (err) => {
-        handleFirestoreWriteError(err, 'orders delta sync');
+        handleFirestoreWriteError(err, 'rtdb live_events sync');
       }
     });
 
     const unsubDeletedDelta = subscribeCollectionDeltas('deleted_orders', {
       onAddOrUpdate: (id, tomb) => {
-        deletedOrderIdsRef.current.add(id);
-        const tombNum = Number(tomb?.order_number) || 0;
-        setOrders((prev) => {
-          const filtered = prev.filter(
-            (o) => o.id !== id && !(tombNum > 0 && Number(o.order_number) === tombNum)
-          );
-          if (filtered.length === prev.length) return prev;
-          ordersRef.current = filtered;
-          scheduleAsyncOrderPersistence(filtered);
-          return filtered;
-        });
+        applyIncomingOrderDelete(id, Number(tomb?.order_number) || 0);
       }
     });
 
-    return () => {
-      unsubOrdersDelta();
-      unsubDeletedDelta();
+    // Instant 0ms same-browser cross-tab sync via BroadcastChannel
+    let bc: BroadcastChannel | null = null;
+    if (typeof window !== 'undefined' && 'BroadcastChannel' in window) {
+      try {
+        bc = new BroadcastChannel('broomies_oms_live_v1');
+        broadcastChannelRef.current = bc;
+        bc.onmessage = (event) => {
+          const msg = event.data;
+          if (!msg || msg.sender === CLIENT_TAB_ID) return;
+          if (msg.type === 'order_mutation') {
+            if (msg.action === 'delete') {
+              applyIncomingOrderDelete(msg.id, Number(msg.data?.order_number) || 0);
+            } else if (msg.data && msg.id) {
+              applyIncomingOrderMutation({ ...msg.data, id: msg.id } as Order);
+            }
+          } else if (msg.type === 'orders_clear') {
+            setOrders([]);
+            ordersRef.current = [];
+            scheduleAsyncOrderPersistence([]);
+          }
+        };
+      } catch {}
+    }
+
+    // Wake-up, network-recovery, & 15s lightweight delta failsafe (guarantees 24x7 sync across sleep/proxies)
+    const handleVisibilityOrOnline = () => {
+      if (document.visibilityState === 'visible') {
+        ensureRtdbOnline();
+        syncMissedDeltas(false);
+      }
     };
-  }, [handleFirestoreWriteError]);
+    const handleOnline = () => {
+      ensureRtdbOnline();
+      syncMissedDeltas(false);
+    };
+    const handleFocus = () => {
+      if (Date.now() - lastServerSyncMsRef.current > 10000) {
+        ensureRtdbOnline();
+        syncMissedDeltas(false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleFocus);
+
+    const deltaHeartbeat = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        syncMissedDeltas(false);
+      }
+    }, 15000);
+
+    return () => {
+      unsubLiveEvents();
+      unsubDeletedDelta();
+      clearTimeout(waSyncDebounce);
+      clearInterval(deltaHeartbeat);
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleFocus);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {}
+        if (broadcastChannelRef.current === bc) {
+          broadcastChannelRef.current = null;
+        }
+      }
+    };
+  }, [handleFirestoreWriteError, applyIncomingOrderMutation, applyIncomingOrderDelete, syncMissedDeltas, checkWhatsAppStatus]);
 
   // 2. Real-time Firestore Sync for Delivery Partners (Live GPS & Status Sync)
   useEffect(() => {
@@ -2104,6 +2411,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updated = sanitizeOrderForFirestore(rawUpdated);
     const targetNum = Number(target.order_number) || 0;
+    recentLocalMutationTimesRef.current.set(id, Date.now());
 
     setOrders((prev) => {
       const next = prev.map((ord) => (ord.id === id || (targetNum > 0 && Number(ord.order_number) === targetNum) ? { ...ord, ...updated, id: ord.id } : ord));
@@ -2184,7 +2492,10 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     safeSaveOrdersToLocalStorage([]);
     idbSet(LOCAL_STORAGE_KEY_ORDERS, []).catch(() => {});
 
-    // 2. Call backend to clear RAM cache, disk snapshot, and RTDB
+    // 2. Call backend to clear RAM cache, disk snapshot, and RTDB + notify sibling tabs
+    try {
+      broadcastChannelRef.current?.postMessage({ type: 'orders_clear', sender: CLIENT_TAB_ID });
+    } catch {}
     fetch('/api/orders', { method: 'DELETE' }).catch(() => {});
 
     // 3. Perform atomic batch delete on Firestore collection
@@ -2254,6 +2565,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updated: Order = { ...target, ...updates };
     const targetNum = Number(target.order_number) || 0;
+    recentLocalMutationTimesRef.current.set(id, Date.now());
 
     setOrders((prev) => {
       const next = prev.map((ord) => (ord.id === id || (targetNum > 0 && Number(ord.order_number) === targetNum) ? { ...ord, ...updated, id: ord.id } : ord));
@@ -2347,6 +2659,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const targetNum = Number(targetOrder.order_number) || 0;
+    recentLocalMutationTimesRef.current.set(id, Date.now());
     setOrders((prev) => {
       const next = prev.map((o) => (o.id === id || (targetNum > 0 && Number(o.order_number) === targetNum) ? { ...o, ...updatedOrder, id: o.id } : o));
       ordersRef.current = next;
@@ -2416,6 +2729,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const targetNum = Number(targetOrder.order_number) || 0;
+    recentLocalMutationTimesRef.current.set(id, Date.now());
     setOrders((prev) => {
       const next = prev.map((ord) => {
         if (ord.id === id || (targetNum > 0 && Number(ord.order_number) === targetNum)) {

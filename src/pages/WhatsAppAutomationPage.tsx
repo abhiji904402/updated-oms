@@ -23,7 +23,12 @@ import {
   Copy,
   Check,
   Sparkles,
-  Search
+  Search,
+  Plug,
+  KeyRound,
+  Globe,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { useOMS } from '../lib/store';
 import { isPaymentPending } from '../lib/orderLogic';
@@ -34,6 +39,7 @@ import {
   renderWhatsAppTemplate,
   formatWhatsAppPhone
 } from '../components/WhatsAppPopup';
+import { WhatsAppDispatchDiagnostics } from '../components/WhatsAppDispatchDiagnostics';
 
 type HubTab = 'qr_link' | 'one_click' | 'rules' | 'templates' | 'logs' | 'outbox';
 type TemplateKey = 'confirm' | 'dispatch' | 'pickup' | 'delivered' | 'reminder';
@@ -67,17 +73,45 @@ export const WhatsAppAutomationPage: React.FC = () => {
   const [qrCode, setQrCode] = useState<string | null>(null);
   const [pairingPhone, setPairingPhone] = useState<string>('');
   const [pairingCode, setPairingCode] = useState<string | null>(null);
-  const [linkMethod, setLinkMethod] = useState<'qr' | 'code'>('qr');
+  const [linkMethod, setLinkMethod] = useState<'api' | 'qr' | 'code'>('api');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [isCloudSyncing, setIsCloudSyncing] = useState<boolean>(false);
   const [confirmingUnlink, setConfirmingUnlink] = useState<boolean>(false);
+  const [isUnlinking, setIsUnlinking] = useState<boolean>(false);
+
+  // WhatsApp API Gateway Connect State (Zero Logout)
+  type ApiProvider = 'meta' | 'custom_webhook' | 'ultramsg' | 'greenapi';
+  const [showApiConfigEditor, setShowApiConfigEditor] = useState<boolean>(false);
+  const [apiProvider, setApiProvider] = useState<ApiProvider>('meta');
+  const [apiFields, setApiFields] = useState({
+    metaPhoneNumberId: '',
+    metaAccessToken: '',
+    customWebhookUrl: '',
+    customWebhookKey: '',
+    ultraMsgInstanceId: '',
+    ultraMsgToken: '',
+    greenApiInstanceId: '',
+    greenApiToken: '',
+    phoneNumber: '',
+    businessName: 'Broomies Bakery'
+  });
+  const [savedSecretFlags, setSavedSecretFlags] = useState({
+    hasMetaAccessToken: false,
+    hasCustomWebhookKey: false,
+    hasUltraMsgToken: false,
+    hasGreenApiToken: false
+  });
+  const [showSecretField, setShowSecretField] = useState<boolean>(false);
+  const [isTestingApi, setIsTestingApi] = useState<boolean>(false);
+  const [isConnectingApi, setIsConnectingApi] = useState<boolean>(false);
+  const [apiFeedback, setApiFeedback] = useState<{ status: 'success' | 'error'; message: string } | null>(null);
+  const [apiFieldsHydrated, setApiFieldsHydrated] = useState<boolean>(false);
 
   // Queue & Logs State
   const [queueItems, setQueueItems] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [isFlushing, setIsFlushing] = useState<boolean>(false);
-  const [logSearch, setLogSearch] = useState<string>('');
 
   // Automation Rules & Templates State (Default ON, persisted locally & on server)
   const [config, setConfig] = useState<any>(() => {
@@ -109,6 +143,53 @@ export const WhatsAppAutomationPage: React.FC = () => {
   const [isSavingTemplates, setIsSavingTemplates] = useState<boolean>(false);
   const [copiedVar, setCopiedVar] = useState<string | null>(null);
 
+  // Meta Template Submission & Approval Status State
+  const [isSubmittingMeta, setIsSubmittingMeta] = useState<boolean>(false);
+  const [metaTemplatesList, setMetaTemplatesList] = useState<any[]>([]);
+  const [isCheckingMetaTemplates, setIsCheckingMetaTemplates] = useState<boolean>(false);
+
+  const handleFetchMetaTemplatesStatus = async () => {
+    setIsCheckingMetaTemplates(true);
+    try {
+      const res = await fetch('/api/whatsapp/templates-status');
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setMetaTemplatesList(data.templates || []);
+        showNotification(`Fetched ${data.templates?.length || 0} templates from Meta WABA.`);
+      } else {
+        showNotification(data.error || 'Could not fetch Meta template status.');
+      }
+    } catch {
+      showNotification('Network error fetching Meta templates');
+    } finally {
+      setIsCheckingMetaTemplates(false);
+    }
+  };
+
+  const handleSubmitTemplateToMeta = async () => {
+    setIsSubmittingMeta(true);
+    try {
+      const templateName = `broomies_${activeTemplateKey}_v1`;
+      const textContent = templatesDraft[activeTemplateKey];
+      const res = await fetch('/api/whatsapp/submit-template', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ templateName, category: 'UTILITY', textContent })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showNotification(data.message || 'Template submitted to Meta successfully!');
+        handleFetchMetaTemplatesStatus();
+      } else {
+        showNotification(data.error || 'Failed to submit template to Meta.');
+      }
+    } catch {
+      showNotification('Network error while submitting template to Meta.');
+    } finally {
+      setIsSubmittingMeta(false);
+    }
+  };
+
   // Test Message State (matches Screenshot)
   const [testPhone, setTestPhone] = useState('');
   const [testMessage, setTestMessage] = useState(
@@ -127,10 +208,25 @@ export const WhatsAppAutomationPage: React.FC = () => {
   const [isSendingBulkReminder, setIsSendingBulkReminder] = useState(false);
 
   const formatDisplayPhone = (raw?: string) => {
-    if (!raw) return '+919910759790';
-    const clean = String(raw).replace(/[^0-9]/g, '');
-    return clean ? `+${clean}` : '+919910759790';
+    if (!raw) return 'WhatsApp Connected';
+    const trimmed = String(raw).trim();
+    if (/^[a-zA-Z]/.test(trimmed)) return trimmed;
+    const clean = trimmed.replace(/[^0-9]/g, '');
+    return clean ? `+${clean}` : trimmed;
   };
+
+  const getGatewayProviderLabel = (gwType?: string) => {
+    if (gwType === 'meta') return 'Meta Official Cloud API';
+    if (gwType === 'custom_webhook') return 'Custom WhatsApp API';
+    if (gwType === 'ultramsg') return 'UltraMsg API';
+    if (gwType === 'greenapi') return 'GreenAPI';
+    return 'Multi-Device Socket';
+  };
+
+  const isExternalApiConnected = Boolean(
+    status.connected &&
+    (status.apiConnected || (status.gatewayType && status.gatewayType !== 'none' && status.gatewayType !== 'in_house_qr'))
+  );
 
   const fetchAllData = useCallback(async (showSpinner = false) => {
     if (showSpinner) setIsRefreshing(true);
@@ -145,8 +241,8 @@ export const WhatsAppAutomationPage: React.FC = () => {
       if (statusRes.ok) {
         const data = await statusRes.json();
         setStatus(data);
-        if (data.qrCode) setQrCode(data.qrCode);
-        if (data.pairingCode) setPairingCode(data.pairingCode);
+        setQrCode(data.qrCode || null);
+        setPairingCode(data.pairingCode || null);
         checkWhatsAppStatus();
       }
       if (queueRes.ok) {
@@ -162,6 +258,34 @@ export const WhatsAppAutomationPage: React.FC = () => {
         const cData = await cfgRes.json();
         const serverCfg = cData?.config || cData;
         if (serverCfg && typeof serverCfg === 'object') {
+          if (serverCfg.gatewayConfig) {
+            setSavedSecretFlags({
+              hasMetaAccessToken: Boolean(serverCfg.gatewayConfig.hasMetaAccessToken),
+              hasCustomWebhookKey: Boolean(serverCfg.gatewayConfig.hasCustomWebhookKey),
+              hasUltraMsgToken: Boolean(serverCfg.gatewayConfig.hasUltraMsgToken),
+              hasGreenApiToken: Boolean(serverCfg.gatewayConfig.hasGreenApiToken)
+            });
+            if (!apiFieldsHydrated) {
+              setApiFieldsHydrated(true);
+              if (
+                serverCfg.gatewayType === 'meta' ||
+                serverCfg.gatewayType === 'custom_webhook' ||
+                serverCfg.gatewayType === 'ultramsg' ||
+                serverCfg.gatewayType === 'greenapi'
+              ) {
+                setApiProvider(serverCfg.gatewayType);
+              }
+              setApiFields((prev) => ({
+                ...prev,
+                metaPhoneNumberId: serverCfg.gatewayConfig.metaPhoneNumberId || prev.metaPhoneNumberId,
+                customWebhookUrl: serverCfg.gatewayConfig.customWebhookUrl || prev.customWebhookUrl,
+                ultraMsgInstanceId: serverCfg.gatewayConfig.ultraMsgInstanceId || prev.ultraMsgInstanceId,
+                greenApiInstanceId: serverCfg.gatewayConfig.greenApiInstanceId || prev.greenApiInstanceId,
+                phoneNumber: serverCfg.phoneNumber && !String(serverCfg.phoneNumber).startsWith('Meta ID:') ? serverCfg.phoneNumber : prev.phoneNumber,
+                businessName: serverCfg.businessName || prev.businessName
+              }));
+            }
+          }
           setConfig((prev: any) => {
             const hasUserCustom = Boolean(serverCfg.userCustomizedRules || prev.userCustomizedRules);
             const merged = {
@@ -193,7 +317,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
     } catch {} finally {
       if (showSpinner) setIsRefreshing(false);
     }
-  }, [checkWhatsAppStatus]);
+  }, [checkWhatsAppStatus, apiFieldsHydrated]);
 
   useEffect(() => {
     fetchAllData();
@@ -210,15 +334,20 @@ export const WhatsAppAutomationPage: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ forceRelink })
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        const data = await res.json();
         if (data.qrCode) {
           setQrCode(data.qrCode);
           showNotification('Fresh WhatsApp QR Code generated! Scan via WhatsApp > Linked Devices.');
         } else if (data.connected) {
+          setQrCode(null);
           showNotification(`Already connected & active (${formatDisplayPhone(data.phoneNumber)})!`);
+        } else {
+          showNotification(data.message || 'Connecting to WhatsApp... please wait a moment.');
         }
         await fetchAllData();
+      } else {
+        showNotification(data.error || 'Failed generating QR code');
       }
     } catch {
       showNotification('Failed generating QR code');
@@ -251,21 +380,129 @@ export const WhatsAppAutomationPage: React.FC = () => {
     }
   };
 
-  const handleDisconnect = async () => {
-    if (!confirmingUnlink) {
+  const handleDisconnect = async (skipConfirm = false) => {
+    if (!skipConfirm && !confirmingUnlink) {
       setConfirmingUnlink(true);
       setTimeout(() => setConfirmingUnlink(false), 5000);
       return;
     }
     setConfirmingUnlink(false);
+    setIsUnlinking(true);
     try {
-      await fetch('/api/whatsapp/disconnect', { method: 'POST' });
-      setStatus({ connected: false, sessionState: 'disconnected', phoneNumber: '', hasExistingSession: false });
-      setQrCode(null);
-      setPairingCode(null);
-      await checkWhatsAppStatus();
-      showNotification('WhatsApp session unlinked manually');
-    } catch {}
+      const res = await fetch('/api/whatsapp/disconnect', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setStatus({ connected: false, sessionState: 'disconnected', phoneNumber: '', hasExistingSession: false });
+        setQrCode(null);
+        setPairingCode(null);
+        await fetchAllData(true);
+        showNotification('WhatsApp session unlinked & logged out cleanly.');
+      } else {
+        showNotification(data.error || 'Could not unlink WhatsApp session.');
+      }
+    } catch {
+      showNotification('Network error while unlinking WhatsApp session.');
+    } finally {
+      setIsUnlinking(false);
+    }
+  };
+
+  const buildGatewayPayload = () => {
+    return {
+      gatewayType: apiProvider,
+      phoneNumber: apiFields.phoneNumber.trim(),
+      businessName: apiFields.businessName.trim() || 'Broomies Bakery',
+      gatewayConfig: {
+        metaPhoneNumberId: apiFields.metaPhoneNumberId.trim(),
+        metaAccessToken: apiFields.metaAccessToken.trim(),
+        customWebhookUrl: apiFields.customWebhookUrl.trim(),
+        customWebhookKey: apiFields.customWebhookKey.trim(),
+        ultraMsgInstanceId: apiFields.ultraMsgInstanceId.trim(),
+        ultraMsgToken: apiFields.ultraMsgToken.trim(),
+        greenApiInstanceId: apiFields.greenApiInstanceId.trim(),
+        greenApiToken: apiFields.greenApiToken.trim()
+      }
+    };
+  };
+
+  const handleOpenApiConnect = () => {
+    setActiveTab('qr_link');
+    setLinkMethod('api');
+    setShowApiConfigEditor(true);
+    setApiFeedback(null);
+  };
+
+  const handleTestApiConnection = async () => {
+    setIsTestingApi(true);
+    setApiFeedback(null);
+    try {
+      const payload = buildGatewayPayload();
+      const res = await fetch('/api/whatsapp/test-gateway', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (data.phone && !apiFields.phoneNumber.trim()) {
+          setApiFields((prev) => ({ ...prev, phoneNumber: data.phone }));
+        }
+        if (data.businessName) {
+          setApiFields((prev) => ({ ...prev, businessName: data.businessName }));
+        }
+        setApiFeedback({ status: 'success', message: data.message || 'WhatsApp API verified successfully!' });
+        showNotification(data.message || 'WhatsApp API connection verified!');
+      } else {
+        const msg = data.error || 'Could not verify WhatsApp API credentials.';
+        setApiFeedback({ status: 'error', message: msg });
+        showNotification(msg);
+      }
+    } catch {
+      const msg = 'Network error while testing WhatsApp API connection.';
+      setApiFeedback({ status: 'error', message: msg });
+      showNotification(msg);
+    } finally {
+      setIsTestingApi(false);
+    }
+  };
+
+  const handleConnectWhatsAppApi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsConnectingApi(true);
+    setApiFeedback(null);
+    try {
+      const payload = buildGatewayPayload();
+      const res = await fetch('/api/whatsapp/connect-gateway', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setApiFeedback({ status: 'success', message: data.message || 'WhatsApp API connected permanently (Zero Logout)!' });
+        setShowApiConfigEditor(false);
+        // Clear plaintext secret inputs after saving securely on server
+        setApiFields((prev) => ({
+          ...prev,
+          metaAccessToken: '',
+          customWebhookKey: '',
+          ultraMsgToken: '',
+          greenApiToken: ''
+        }));
+        showNotification('✅ WhatsApp API connected permanently! Zero logout guaranteed.');
+        await fetchAllData(true);
+      } else {
+        const msg = data.error || 'Failed to connect WhatsApp API.';
+        setApiFeedback({ status: 'error', message: msg });
+        showNotification(msg);
+      }
+    } catch {
+      const msg = 'Network error while saving WhatsApp API connection.';
+      setApiFeedback({ status: 'error', message: msg });
+      showNotification(msg);
+    } finally {
+      setIsConnectingApi(false);
+    }
   };
 
   const handleCloudSync = async (action: 'backup' | 'restore') => {
@@ -493,7 +730,18 @@ export const WhatsAppAutomationPage: React.FC = () => {
             orderNumber: ord.order_number,
             customerName: ord.customer_name,
             orderId: ord.id,
-            type: 'reminder'
+            type: 'reminder',
+            orderData: {
+              order_number: ord.order_number,
+              customer_name: ord.customer_name,
+              item_type: ord.item_type,
+              quantity: ord.quantity,
+              total_amount: ord.total_amount,
+              advance_amount: ord.advance_amount,
+              remaining_balance: ord.remaining_balance,
+              payment_type: ord.payment_type,
+              outlet: ord.outlet
+            }
           })
         });
         sent++;
@@ -520,17 +768,10 @@ export const WhatsAppAutomationPage: React.FC = () => {
     );
   }, [orders, oneClickSearch]);
 
-  const filteredLogs = useMemo(() => {
-    if (!logSearch.trim()) return logs;
-    const q = logSearch.toLowerCase();
-    return logs.filter(
-      (l) =>
-        String(l.order_number || '').includes(q) ||
-        (l.recipient_phone || l.phone || '').toLowerCase().includes(q) ||
-        (l.customer_name || '').toLowerCase().includes(q) ||
-        (l.message || '').toLowerCase().includes(q)
-    );
-  }, [logs, logSearch]);
+  const failedLogsCount = useMemo(
+    () => logs.filter((l) => String(l.status || '').toLowerCase() === 'failed').length,
+    [logs]
+  );
 
   return (
     <div className="p-3 sm:p-5 lg:p-6 space-y-5 max-w-6xl mx-auto">
@@ -556,12 +797,21 @@ export const WhatsAppAutomationPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            type="button"
+            onClick={handleOpenApiConnect}
+            className="px-3.5 py-2.5 rounded-2xl bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-500 hover:to-emerald-500 border border-emerald-400/40 text-white text-xs font-extrabold flex items-center gap-2 shadow-lg shadow-emerald-950/60 transition cursor-pointer"
+          >
+            <Plug className="w-3.5 h-3.5" />
+            <span>{isExternalApiConnected ? 'WhatsApp API Settings' : 'Connect WhatsApp API'}</span>
+          </button>
+
           {status.connected ? (
             <div className="bg-[#061f18] border border-emerald-500/40 rounded-2xl px-3.5 py-2 flex items-center gap-3">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
               <div className="leading-tight">
                 <div className="text-[11px] font-black uppercase tracking-wider text-emerald-400">
-                  LINKED &amp; ACTIVE
+                  {isExternalApiConnected ? 'API LINKED (0 LOGOUT)' : 'LINKED & ACTIVE'}
                 </div>
                 <div className="text-[11px] font-mono text-slate-300">
                   {formatDisplayPhone(status.phoneNumber)}
@@ -569,14 +819,15 @@ export const WhatsAppAutomationPage: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={handleDisconnect}
-                className={`px-2.5 py-1 rounded-xl border text-[11px] font-extrabold transition cursor-pointer ${
+                onClick={() => handleDisconnect(false)}
+                disabled={isUnlinking}
+                className={`px-2.5 py-1 rounded-xl border text-[11px] font-extrabold transition cursor-pointer disabled:opacity-50 ${
                   confirmingUnlink
                     ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white animate-pulse'
                     : 'bg-[#351520] hover:bg-rose-900/80 border-rose-500/40 text-rose-300'
                 }`}
               >
-                {confirmingUnlink ? 'Confirm Unlink?' : 'Unlink'}
+                {isUnlinking ? 'Unlinking...' : confirmingUnlink ? 'Confirm Unlink?' : 'Unlink'}
               </button>
             </div>
           ) : status.hasExistingSession && status.sessionState === 'connecting' ? (
@@ -585,6 +836,15 @@ export const WhatsAppAutomationPage: React.FC = () => {
               <div className="text-xs font-extrabold text-emerald-300">
                 Reconnecting {formatDisplayPhone(status.savedPhoneNumber || status.phoneNumber)}...
               </div>
+              <button
+                type="button"
+                onClick={() => handleDisconnect(true)}
+                disabled={isUnlinking}
+                className="px-2.5 py-1 rounded-xl bg-rose-900/80 hover:bg-rose-800 border border-rose-500/50 text-rose-200 text-[11px] font-extrabold transition cursor-pointer disabled:opacity-50"
+                title="Wipe saved session and start fresh login"
+              >
+                {isUnlinking ? 'Deleting...' : 'Delete Session & Fresh Login'}
+              </button>
             </div>
           ) : (
             <div className="bg-amber-950/60 border border-amber-500/40 rounded-2xl px-3.5 py-2 flex items-center gap-2.5">
@@ -617,8 +877,8 @@ export const WhatsAppAutomationPage: React.FC = () => {
               : 'bg-[#111522] hover:bg-[#171c2d] text-slate-300 border border-slate-800'
           }`}
         >
-          <QrCode className="w-3.5 h-3.5" />
-          <span>Official WhatsApp QR Link</span>
+          <Plug className="w-3.5 h-3.5" />
+          <span>WhatsApp API &amp; QR Link</span>
           <span className={`w-2 h-2 rounded-full ${status.connected ? 'bg-emerald-200' : 'bg-amber-400'}`} />
         </button>
 
@@ -674,7 +934,12 @@ export const WhatsAppAutomationPage: React.FC = () => {
           }`}
         >
           <Clock className="w-3.5 h-3.5 text-emerald-400" />
-          <span>📊 Dispatch Logs ({logs.length})</span>
+          <span>📊 Dispatch Logs &amp; Chat ({logs.length})</span>
+          {failedLogsCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-rose-600 text-white">
+              {failedLogsCount} err
+            </span>
+          )}
         </button>
 
         <button
@@ -696,7 +961,7 @@ export const WhatsAppAutomationPage: React.FC = () => {
       {/* =================================================================== */}
       {activeTab === 'qr_link' && (
         <div className="bg-[#071318] border border-emerald-500/30 rounded-3xl p-5 sm:p-7 space-y-6 shadow-2xl">
-          {status.connected ? (
+          {status.connected && !showApiConfigEditor ? (
             <>
               {/* Connected Banner Header */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -707,63 +972,87 @@ export const WhatsAppAutomationPage: React.FC = () => {
                   <div>
                     <div className="flex items-center gap-2.5 flex-wrap">
                       <h2 className="text-lg sm:text-xl font-black text-white">
-                        Official WhatsApp Linked &amp; Active
+                        {isExternalApiConnected
+                          ? `${getGatewayProviderLabel(status.gatewayType)} Connected`
+                          : 'Official WhatsApp Linked & Active'}
                       </h2>
                       <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-[#07291e] text-emerald-400 border border-emerald-500/40">
-                        Multi-Device Live
+                        {isExternalApiConnected ? 'Permanent API • Zero Logout' : 'Multi-Device Live'}
                       </span>
-                      {status.alreadyLinkedOnOtherDevice && (
+                      {status.alreadyLinkedOnOtherDevice && !isExternalApiConnected && (
                         <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-indigo-950/90 text-indigo-300 border border-indigo-500/40">
                           Synced Live Across Preview &amp; Production
                         </span>
                       )}
                     </div>
                     <p className="text-xs text-slate-300 mt-1">
-                      {status.alreadyLinkedOnOtherDevice
-                        ? 'Your WhatsApp session is live 24/7 on your deployed server and synced here automatically. All automated & test messages send live without logging you out.'
-                        : 'Your phone is connected. Background automated order messages will deliver directly through this WhatsApp account.'}
+                      {isExternalApiConnected
+                        ? 'Your WhatsApp API is permanently connected & synced to Firebase Cloud. Automated order messages, OTPs, and test messages will send 24/7 with zero logouts.'
+                        : status.alreadyLinkedOnOtherDevice
+                          ? 'Your WhatsApp session is live 24/7 on your deployed server and synced here automatically. All automated & test messages send live without logging you out.'
+                          : 'Your phone is connected. Background automated order messages will deliver directly through this WhatsApp account.'}
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 flex-wrap shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleCloudSync('backup')}
-                    disabled={isCloudSyncing}
-                    className="px-3.5 py-2.5 rounded-xl bg-[#0d1c24] hover:bg-emerald-950 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
-                    title="Keep session permanently logged in across deployments"
+                    onClick={handleOpenApiConnect}
+                    className="px-3.5 py-2.5 rounded-xl bg-indigo-950 hover:bg-indigo-900 border border-indigo-500/40 text-indigo-200 text-xs font-extrabold flex items-center gap-1.5 transition cursor-pointer"
                   >
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>{isCloudSyncing ? 'Syncing...' : 'Cloud Lock Active'}</span>
+                    <Plug className="w-3.5 h-3.5" />
+                    <span>{isExternalApiConnected ? 'Edit WhatsApp API' : 'Switch to WhatsApp API'}</span>
                   </button>
+
+                  {!isExternalApiConnected && (
+                    <button
+                      type="button"
+                      onClick={() => handleCloudSync('backup')}
+                      disabled={isCloudSyncing}
+                      className="px-3.5 py-2.5 rounded-xl bg-[#0d1c24] hover:bg-emerald-950 border border-emerald-500/30 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                      title="Keep session permanently logged in across deployments"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>{isCloudSyncing ? 'Syncing...' : 'Cloud Lock Active'}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
-                    onClick={handleDisconnect}
-                    className={`px-4 py-2.5 rounded-xl border text-xs font-extrabold flex items-center gap-2 transition cursor-pointer ${
+                    onClick={() => handleDisconnect(false)}
+                    disabled={isUnlinking}
+                    className={`px-4 py-2.5 rounded-xl border text-xs font-extrabold flex items-center gap-2 transition cursor-pointer disabled:opacity-50 ${
                       confirmingUnlink
                         ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white'
                         : 'bg-[#2a121a] hover:bg-rose-950 border-rose-500/40 text-rose-300'
                     }`}
                   >
                     <Power className="w-3.5 h-3.5" />
-                    <span>{confirmingUnlink ? 'Click Again to Confirm Log Out' : 'Unlink / Log Out WhatsApp'}</span>
+                    <span>
+                      {isUnlinking
+                        ? 'Disconnecting...'
+                        : confirmingUnlink
+                          ? 'Click Again to Confirm Disconnect'
+                          : isExternalApiConnected
+                            ? 'Disconnect API'
+                            : 'Unlink / Log Out WhatsApp'}
+                    </span>
                   </button>
                 </div>
               </div>
 
-              {/* 3 Info Cards Grid — Exact Match to User Screenshot */}
+              {/* 3 Info Cards Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="bg-[#0b131e] border border-slate-800/90 rounded-2xl p-5 space-y-1.5">
                   <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
-                    LINKED PHONE NUMBER
+                    {isExternalApiConnected ? 'CONNECTED API / NUMBER' : 'LINKED PHONE NUMBER'}
                   </span>
-                  <div className="text-lg font-black text-emerald-400 font-mono">
+                  <div className="text-lg font-black text-emerald-400 font-mono truncate">
                     {formatDisplayPhone(status.phoneNumber)}
                   </div>
                   <span className="text-xs text-slate-400 block">
-                    Official WhatsApp Account
+                    {isExternalApiConnected ? 'Permanent API Connection' : 'Official WhatsApp Account'}
                   </span>
                 </div>
 
@@ -772,10 +1061,14 @@ export const WhatsAppAutomationPage: React.FC = () => {
                     BUSINESS PROFILE
                   </span>
                   <div className="text-lg font-black text-white">
-                    {status.userName || 'Broomies Bakery'}
+                    {status.userName || status.businessName || 'Broomies Bakery'}
                   </div>
                   <span className="text-xs text-slate-400 block">
-                    {status.alreadyLinkedOnOtherDevice ? '24/7 Multi-Device Cloud Sync' : 'Direct Socket Connection'}
+                    {isExternalApiConnected
+                      ? 'Cloud Synced Across All Devices'
+                      : status.alreadyLinkedOnOtherDevice
+                        ? '24/7 Multi-Device Cloud Sync'
+                        : 'Direct Socket Connection'}
                   </span>
                 </div>
 
@@ -785,33 +1078,61 @@ export const WhatsAppAutomationPage: React.FC = () => {
                   </span>
                   <div className="text-lg font-black text-emerald-400 flex items-center gap-1.5">
                     <Zap className="w-4 h-4" />
-                    <span>{status.alreadyLinkedOnOtherDevice ? 'Live Peer Relay' : 'Multi-Device Socket'}</span>
+                    <span>
+                      {isExternalApiConnected
+                        ? getGatewayProviderLabel(status.gatewayType)
+                        : status.alreadyLinkedOnOtherDevice
+                          ? 'Live Peer Relay'
+                          : 'Multi-Device Socket'}
+                    </span>
                   </div>
                   <span className="text-xs text-slate-400 block">
-                    {status.alreadyLinkedOnOtherDevice ? 'Synced Across All Devices (0 Logouts)' : 'Zero Subscription Costs (100% Free)'}
+                    {isExternalApiConnected
+                      ? '24/7 Permanent API (Zero Logouts)'
+                      : status.alreadyLinkedOnOtherDevice
+                        ? 'Synced Across All Devices (0 Logouts)'
+                        : 'Zero Subscription Costs (100% Free)'}
                   </span>
                 </div>
               </div>
             </>
           ) : (
-            /* When Unlinked: QR Code + 8-Digit Pairing Code + Cloud Restore */
+            /* Connect WhatsApp API (Recommended - Zero Logout) + QR Code + 8-Digit Pairing Code */
             <div className="space-y-6">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
                 <div>
                   <h2 className="text-lg font-black text-white flex items-center gap-2">
-                    <QrCode className="w-5 h-5 text-emerald-400" />
-                    <span>Link Official WhatsApp Account (Pre-Deploy &amp; Post-Deploy Sync)</span>
+                    <Plug className="w-5 h-5 text-emerald-400" />
+                    <span>Connect WhatsApp API or Link Device</span>
                   </h2>
                   <p className="text-xs text-slate-400 mt-1">
-                    Once linked, your session is backed up to Firebase Cloud so it never logs out and works across all devices.
+                    Connect your WhatsApp API for permanent 24/7 delivery with zero logouts, or link via QR / 8-Digit Code.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
-                    onClick={() => setLinkMethod('qr')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                    onClick={() => {
+                      setLinkMethod('api');
+                      setApiFeedback(null);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition ${
+                      linkMethod === 'api'
+                        ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-950/60'
+                        : 'bg-slate-900 text-slate-300 border border-slate-700 hover:border-emerald-500/50'
+                    }`}
+                  >
+                    <Plug className="w-3.5 h-3.5" />
+                    <span>WhatsApp API Connect (No Logout)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowApiConfigEditor(false);
+                      setLinkMethod('qr');
+                    }}
+                    className={`px-3 py-2 rounded-xl text-xs font-bold cursor-pointer ${
                       linkMethod === 'qr'
                         ? 'bg-emerald-600 text-white'
                         : 'bg-slate-900 text-slate-400 border border-slate-800'
@@ -821,8 +1142,11 @@ export const WhatsAppAutomationPage: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setLinkMethod('code')}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                    onClick={() => {
+                      setShowApiConfigEditor(false);
+                      setLinkMethod('code');
+                    }}
+                    className={`px-3 py-2 rounded-xl text-xs font-bold cursor-pointer ${
                       linkMethod === 'code'
                         ? 'bg-emerald-600 text-white'
                         : 'bg-slate-900 text-slate-400 border border-slate-800'
@@ -830,19 +1154,302 @@ export const WhatsAppAutomationPage: React.FC = () => {
                   >
                     8-Digit Pairing Code
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleCloudSync('restore')}
-                    disabled={isCloudSyncing}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-950 hover:bg-indigo-900 text-indigo-300 border border-indigo-700/60 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Cloud className="w-3.5 h-3.5" />
-                    <span>Restore Cloud Session</span>
-                  </button>
+                  {status.connected && showApiConfigEditor ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowApiConfigEditor(false)}
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold cursor-pointer"
+                    >
+                      Back to Status
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleCloudSync('restore')}
+                      disabled={isCloudSyncing}
+                      className="px-3 py-2 rounded-xl bg-indigo-950 hover:bg-indigo-900 text-indigo-300 border border-indigo-700/60 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Cloud className="w-3.5 h-3.5" />
+                      <span>Restore Cloud Session</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {linkMethod === 'qr' ? (
+              {linkMethod === 'api' ? (
+                <form onSubmit={handleConnectWhatsAppApi} className="space-y-5">
+                  {/* Provider Selector Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {[
+                      {
+                        id: 'meta' as ApiProvider,
+                        title: 'Meta Cloud API',
+                        subtitle: 'Official WhatsApp Business API',
+                        badge: 'Official'
+                      },
+                      {
+                        id: 'custom_webhook' as ApiProvider,
+                        title: 'Custom WhatsApp API',
+                        subtitle: 'Your own API URL + API Key',
+                        badge: 'Your API'
+                      },
+                      {
+                        id: 'ultramsg' as ApiProvider,
+                        title: 'UltraMsg API',
+                        subtitle: 'Instance ID + Token',
+                        badge: 'Gateway'
+                      },
+                      {
+                        id: 'greenapi' as ApiProvider,
+                        title: 'GreenAPI',
+                        subtitle: 'Instance ID + API Token',
+                        badge: 'Gateway'
+                      }
+                    ].map((prov) => {
+                      const selected = apiProvider === prov.id;
+                      return (
+                        <button
+                          key={prov.id}
+                          type="button"
+                          onClick={() => {
+                            setApiProvider(prov.id);
+                            setApiFeedback(null);
+                          }}
+                          className={`text-left p-4 rounded-2xl border transition cursor-pointer ${
+                            selected
+                              ? 'bg-[#08241d] border-emerald-400 shadow-lg shadow-emerald-950/60'
+                              : 'bg-[#0b131e] border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-black text-white">{prov.title}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                                selected
+                                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                                  : 'bg-slate-900 text-slate-400 border border-slate-800'
+                              }`}
+                            >
+                              {prov.badge}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-1">{prov.subtitle}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Provider Credentials Form */}
+                  <div className="bg-[#0b131e] border border-slate-800/90 rounded-2xl p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="text-xs font-extrabold text-white flex items-center gap-2">
+                        <KeyRound className="w-4 h-4 text-emerald-400" />
+                        <span>{getGatewayProviderLabel(apiProvider)} Credentials</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowSecretField((s) => !s)}
+                        className="text-[11px] font-bold text-slate-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        {showSecretField ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{showSecretField ? 'Hide Token / Key' : 'Show Token / Key'}</span>
+                      </button>
+                    </div>
+
+                    {apiProvider === 'meta' && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                            META PHONE NUMBER ID *
+                          </label>
+                          <input
+                            type="text"
+                            value={apiFields.metaPhoneNumberId}
+                            onChange={(e) => setApiFields((prev) => ({ ...prev, metaPhoneNumberId: e.target.value }))}
+                            placeholder="e.g. 482910472819304"
+                            required
+                            className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                            PERMANENT ACCESS TOKEN {savedSecretFlags.hasMetaAccessToken ? '(Saved — leave blank to keep)' : '*'}
+                          </label>
+                          <input
+                            type={showSecretField ? 'text' : 'password'}
+                            value={apiFields.metaAccessToken}
+                            onChange={(e) => setApiFields((prev) => ({ ...prev, metaAccessToken: e.target.value }))}
+                            placeholder={savedSecretFlags.hasMetaAccessToken ? '•••••••••••• (Token saved securely on server)' : 'EAA... Permanent System User Token'}
+                            required={!savedSecretFlags.hasMetaAccessToken}
+                            className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {apiProvider === 'custom_webhook' && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div className="space-y-1.5">
+                            <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                              YOUR WHATSAPP API ENDPOINT URL (HTTPS) *
+                            </label>
+                            <div className="relative">
+                              <Globe className="w-3.5 h-3.5 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                              <input
+                                type="url"
+                                value={apiFields.customWebhookUrl}
+                                onChange={(e) => setApiFields((prev) => ({ ...prev, customWebhookUrl: e.target.value }))}
+                                placeholder="https://your-whatsapp-api.com/api/send"
+                                required
+                                className="w-full bg-[#070b12] border border-slate-700 rounded-xl pl-9 pr-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                              />
+                            </div>
+                          </div>
+                          <div className="space-y-1.5">
+                            <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                              API KEY / BEARER TOKEN {savedSecretFlags.hasCustomWebhookKey ? '(Saved — leave blank to keep)' : '(Optional)'}
+                            </label>
+                            <input
+                              type={showSecretField ? 'text' : 'password'}
+                              value={apiFields.customWebhookKey}
+                              onChange={(e) => setApiFields((prev) => ({ ...prev, customWebhookKey: e.target.value }))}
+                              placeholder={savedSecretFlags.hasCustomWebhookKey ? '•••••••••••• (Key saved securely on server)' : 'Your API Key / Secret Token'}
+                              className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                            />
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          Sends JSON POST with <code className="text-emerald-300">{'{ to, phone, number, message, text, orderNumber, customerName, type }'}</code> and <code className="text-emerald-300">Authorization: Bearer</code> + <code className="text-emerald-300">x-api-key</code> headers.
+                        </p>
+                      </div>
+                    )}
+
+                    {apiProvider === 'ultramsg' && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                            ULTRAMSG INSTANCE ID *
+                          </label>
+                          <input
+                            type="text"
+                            value={apiFields.ultraMsgInstanceId}
+                            onChange={(e) => setApiFields((prev) => ({ ...prev, ultraMsgInstanceId: e.target.value }))}
+                            placeholder="e.g. instance12345"
+                            required
+                            className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                            ULTRAMSG TOKEN {savedSecretFlags.hasUltraMsgToken ? '(Saved — leave blank to keep)' : '*'}
+                          </label>
+                          <input
+                            type={showSecretField ? 'text' : 'password'}
+                            value={apiFields.ultraMsgToken}
+                            onChange={(e) => setApiFields((prev) => ({ ...prev, ultraMsgToken: e.target.value }))}
+                            placeholder={savedSecretFlags.hasUltraMsgToken ? '•••••••••••• (Token saved securely on server)' : 'Enter UltraMsg Token'}
+                            required={!savedSecretFlags.hasUltraMsgToken}
+                            className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {apiProvider === 'greenapi' && (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div className="space-y-1.5">
+                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                            GREENAPI INSTANCE ID *
+                          </label>
+                          <input
+                            type="text"
+                            value={apiFields.greenApiInstanceId}
+                            onChange={(e) => setApiFields((prev) => ({ ...prev, greenApiInstanceId: e.target.value }))}
+                            placeholder="e.g. 7103948271"
+                            required
+                            className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                            GREENAPI TOKEN {savedSecretFlags.hasGreenApiToken ? '(Saved — leave blank to keep)' : '*'}
+                          </label>
+                          <input
+                            type={showSecretField ? 'text' : 'password'}
+                            value={apiFields.greenApiToken}
+                            onChange={(e) => setApiFields((prev) => ({ ...prev, greenApiToken: e.target.value }))}
+                            placeholder={savedSecretFlags.hasGreenApiToken ? '•••••••••••• (Token saved securely on server)' : 'Enter GreenAPI Token'}
+                            required={!savedSecretFlags.hasGreenApiToken}
+                            className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Optional Display Phone + Business Name */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-800/80">
+                      <div className="space-y-1.5">
+                        <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                          WHATSAPP DISPLAY NUMBER (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={apiFields.phoneNumber}
+                          onChange={(e) => setApiFields((prev) => ({ ...prev, phoneNumber: e.target.value }))}
+                          placeholder="e.g. +919910759790"
+                          className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">
+                          BUSINESS NAME
+                        </label>
+                        <input
+                          type="text"
+                          value={apiFields.businessName}
+                          onChange={(e) => setApiFields((prev) => ({ ...prev, businessName: e.target.value }))}
+                          placeholder="Broomies Bakery"
+                          className="w-full bg-[#070b12] border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    </div>
+
+                    {apiFeedback && (
+                      <div
+                        className={`rounded-xl p-3 border text-xs font-bold ${
+                          apiFeedback.status === 'success'
+                            ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
+                            : 'bg-rose-950/70 border-rose-500/50 text-rose-200'
+                        }`}
+                      >
+                        {apiFeedback.message}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleTestApiConnection}
+                        disabled={isTestingApi || isConnectingApi}
+                        className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
+                      >
+                        <ShieldCheck className={`w-4 h-4 text-emerald-400 ${isTestingApi ? 'animate-pulse' : ''}`} />
+                        <span>{isTestingApi ? 'Testing API...' : 'Test API Connection'}</span>
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={isConnectingApi || isTestingApi}
+                        className="px-6 py-2.5 rounded-xl bg-[#0ea568] hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/60 transition cursor-pointer disabled:opacity-50"
+                      >
+                        <Plug className="w-4 h-4" />
+                        <span>{isConnectingApi ? 'Connecting API...' : 'Connect WhatsApp API'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              ) : linkMethod === 'qr' ? (
                 <div className="flex flex-col items-center justify-center py-6 space-y-4">
                   {qrCode ? (
                     <div className="bg-white p-4 rounded-2xl shadow-2xl flex flex-col items-center">
@@ -868,6 +1475,14 @@ export const WhatsAppAutomationPage: React.FC = () => {
                       <p className="text-xs text-emerald-200/80">
                         Your WhatsApp session is safely saved — reconnecting automatically without requiring a QR scan.
                       </p>
+                      <button
+                        type="button"
+                        onClick={() => handleDisconnect(true)}
+                        disabled={isUnlinking}
+                        className="px-4 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-600 text-white font-extrabold text-xs shadow-lg transition cursor-pointer disabled:opacity-50"
+                      >
+                        {isUnlinking ? 'Deleting Session...' : '🗑️ Delete Session & Start Fresh Login'}
+                      </button>
                     </div>
                   ) : (
                     <div className="p-8 rounded-2xl bg-[#0b131e] border border-dashed border-slate-700 text-center max-w-md space-y-3">
@@ -876,17 +1491,22 @@ export const WhatsAppAutomationPage: React.FC = () => {
                       <p className="text-xs text-slate-400">
                         Click below to generate a live Multi-Device QR code and scan it from your phone.
                       </p>
+                      {status?.inHouseEngine?.lastError && (
+                        <p className="text-[11px] text-amber-300 bg-amber-950/50 border border-amber-500/30 rounded-lg px-3 py-2">
+                          {status.inHouseEngine.lastError}
+                        </p>
+                      )}
                     </div>
                   )}
 
                   <button
                     type="button"
-                    onClick={() => handleGenerateQR(Boolean(qrCode))}
+                    onClick={() => handleGenerateQR(true)}
                     disabled={isLoading}
-                    className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-lg flex items-center gap-2 cursor-pointer"
+                    className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs shadow-lg flex items-center gap-2 cursor-pointer disabled:opacity-60"
                   >
                     <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-                    <span>{qrCode ? 'Refresh QR Code' : 'Generate Official QR Code'}</span>
+                    <span>{isLoading ? 'Generating QR Code...' : qrCode ? 'Refresh QR Code' : 'Generate Official QR Code'}</span>
                   </button>
                 </div>
               ) : (
@@ -1231,6 +1851,24 @@ export const WhatsAppAutomationPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                onClick={handleSubmitTemplateToMeta}
+                disabled={isSubmittingMeta}
+                className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-lg cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{isSubmittingMeta ? 'Submitting...' : '🚀 Submit to Meta'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleFetchMetaTemplatesStatus}
+                disabled={isCheckingMetaTemplates}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingMetaTemplates ? 'animate-spin' : ''}`} />
+                <span>Check Meta Status</span>
+              </button>
+              <button
+                type="button"
                 onClick={handleSaveTemplates}
                 disabled={isSavingTemplates}
                 className="px-4 py-2 rounded-xl bg-[#0ea568] hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-lg cursor-pointer"
@@ -1328,101 +1966,74 @@ export const WhatsAppAutomationPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {/* Meta WABA Templates Approval Status Box */}
+          <div className="bg-[#111726] border border-slate-800 rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-xs font-black text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Meta WABA Templates Approval Status ({metaTemplatesList.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleFetchMetaTemplatesStatus}
+                disabled={isCheckingMetaTemplates}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingMetaTemplates ? 'animate-spin' : ''}`} />
+                <span>Check Meta Status</span>
+              </button>
+            </div>
+            {metaTemplatesList.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                Click "Check Meta Status" or "🚀 Submit to Meta" above to view all pre-approved &amp; pending utility message templates on your Meta Cloud API account.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {metaTemplatesList.map((tpl: any) => {
+                  const status = (tpl.status || '').toUpperCase();
+                  const isApproved = status === 'APPROVED';
+                  const isPending = status === 'PENDING';
+                  return (
+                    <div key={tpl.id || tpl.name} className="bg-[#090d16] border border-slate-800 rounded-xl p-3.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-white font-mono truncate">{tpl.name}</span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                          isApproved ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/40' :
+                          isPending ? 'bg-amber-950 text-amber-300 border border-amber-500/40' :
+                          'bg-rose-950 text-rose-300 border border-rose-500/40'
+                        }`}>
+                          {tpl.status}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 flex items-center justify-between">
+                        <span>Lang: {tpl.language || 'en_US'}</span>
+                        <span>Cat: {tpl.category || 'UTILITY'}</span>
+                      </div>
+                      {tpl.rejected_reason && tpl.rejected_reason !== 'NONE' && (
+                        <div className="text-[10px] text-rose-400 font-mono">
+                          Reason: {tpl.rejected_reason}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {/* =================================================================== */}
-      {/* TAB 5: 📊 DISPATCH LOGS                                             */}
+      {/* TAB 5: 📊 DISPATCH LOGS, WEBHOOK MONITOR & INTERACTIVE CHAT SCREEN  */}
       {/* =================================================================== */}
       {activeTab === 'logs' && (
-        <div className="bg-[#0d111d] border border-slate-800/90 rounded-3xl p-5 sm:p-6 space-y-4 shadow-2xl">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
-            <div>
-              <h2 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
-                <Clock className="w-5 h-5 text-emerald-400" />
-                <span>WhatsApp Dispatch History Logs ({logs.length})</span>
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Complete audit trail of all automated and manual WhatsApp notifications.
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={logSearch}
-                onChange={(e) => setLogSearch(e.target.value)}
-                placeholder="Search phone or order #..."
-                className="bg-[#111827] border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500"
-              />
-              <button
-                type="button"
-                onClick={handleClearLogs}
-                disabled={logs.length === 0}
-                className="px-3 py-1.5 rounded-xl bg-rose-950/70 hover:bg-rose-900 border border-rose-500/40 text-rose-300 text-xs font-bold flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Clear Logs</span>
-              </button>
-            </div>
-          </div>
-
-          {filteredLogs.length === 0 ? (
-            <div className="p-10 text-center text-xs text-slate-400 bg-[#111726] rounded-2xl border border-slate-800">
-              No WhatsApp dispatch logs recorded yet.
-            </div>
-          ) : (
-            <div className="space-y-2.5 max-h-[500px] overflow-y-auto pr-1">
-              {filteredLogs.map((log, idx) => (
-                <div
-                  key={log.id || idx}
-                  className="bg-[#111726] border border-slate-800 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono font-black text-white">
-                        {log.recipient_phone || log.phone || 'N/A'}
-                      </span>
-                      {log.order_number && (
-                        <span className="px-2 py-0.5 rounded bg-purple-950 text-purple-300 text-[10px] font-bold">
-                          Order #{log.order_number}
-                        </span>
-                      )}
-                      <span className="text-slate-400">{log.customer_name || 'Customer'}</span>
-                      <span className="text-[10px] text-slate-500 font-mono">
-                        {log.timestamp ? new Date(log.timestamp).toLocaleString() : ''}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-300 line-clamp-2 font-mono">{log.message}</p>
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase ${
-                        log.status === 'delivered' || log.status === 'sent'
-                          ? 'bg-emerald-950 text-emerald-400 border border-emerald-500/40'
-                          : 'bg-amber-950 text-amber-300 border border-amber-500/40'
-                      }`}
-                    >
-                      {log.status || 'sent'}
-                    </span>
-                    {log.direct_url && (
-                      <a
-                        href={log.direct_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold flex items-center gap-1"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        <span>WA Web</span>
-                      </a>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <WhatsAppDispatchDiagnostics
+          logs={logs}
+          onRefresh={() => fetchAllData(true)}
+          onClearLogs={handleClearLogs}
+          showNotification={showNotification}
+        />
       )}
 
       {/* =================================================================== */}

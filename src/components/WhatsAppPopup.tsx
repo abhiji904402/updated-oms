@@ -226,7 +226,22 @@ export const WhatsAppPopup: React.FC<WhatsAppPopupProps> = ({ order, initialType
           orderNumber: order.order_number,
           customerName: order.customer_name,
           orderId: order.id,
-          type: selectedType
+          type: selectedType,
+          orderData: {
+            order_number: order.order_number,
+            customer_name: order.customer_name,
+            item_type: order.item_type,
+            quantity: order.quantity,
+            total_amount: order.total_amount,
+            advance_amount: order.advance_amount,
+            remaining_balance: order.remaining_balance,
+            payment_type: order.payment_type,
+            delivery_date: order.delivery_date || order.order_date,
+            delivery_time_expected: order.delivery_time_expected || order.order_time,
+            delivery_partner: order.delivery_partner,
+            otp: order.otp,
+            outlet: order.outlet
+          }
         })
       });
       const data = await res.json();
