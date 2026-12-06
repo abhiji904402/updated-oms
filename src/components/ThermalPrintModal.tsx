@@ -110,7 +110,7 @@ export const ThermalPrintModal: React.FC<ThermalPrintModalProps> = ({ isOpen, on
               <FileText className="w-3.5 h-3.5 text-emerald-400" /> Print Settings Information
             </div>
             <p>
-              Formatting target: Standard 80mm ESC/POS Thermal Receipt Printers. Generates printable DOM layout with auto page breaks and cut-lines.
+              Formatting target: Standard 80mm ESC/POS Thermal Receipt Printers. Generates printable DOM layout with auto page breaks, cut-lines, and an automatic scannable UPI QR code (<span className="text-emerald-300 font-mono">rollingpinbakes.96223044@hdfcbank</span>) for the exact pending balance.
             </p>
           </div>
 

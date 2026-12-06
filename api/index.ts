@@ -1497,6 +1497,141 @@ function formatTime12HrServer(raw?: string): string {
   return `${String(h).padStart(2, '0')}:${m} ${suffix}`;
 }
 
+const MERCHANT_UPI_ID = 'rollingpinbakes.96223044@hdfcbank';
+const MERCHANT_PAYEE_NAME = 'Rolling Pin Bakes';
+const PUBLIC_PAY_BASE_URL = 'https://br-oms.ai.studio';
+
+function escapeHtmlSafe(val: string): string {
+  return String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildServerUpiUri(amount: number, orderRef?: number | string): string {
+  const safeAmount = Math.max(0.01, Math.min(500000, Number(amount) || 0));
+  const am = safeAmount.toFixed(2);
+  const cleanOrderRef = String(orderRef ?? '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
+  const note = cleanOrderRef ? `Order ${cleanOrderRef} Broomies` : 'Broomies Bakery Order';
+  return `upi://pay?pa=${MERCHANT_UPI_ID}&pn=${encodeURIComponent(MERCHANT_PAYEE_NAME)}&am=${am}&cu=INR&tn=${encodeURIComponent(note)}`;
+}
+
+function buildPayQuerySuffix(amount: number, orderRef?: number | string): string {
+  const safeAmount = Math.max(0, Math.min(500000, Number(amount) || 0));
+  const cleanOrderRef = String(orderRef ?? '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20) || '0';
+  return `o=${encodeURIComponent(cleanOrderRef)}&a=${safeAmount.toFixed(2)}`;
+}
+
+async function generateUpiQrPngBuffer(amount: number, orderRef?: number | string): Promise<Buffer> {
+  const uri = buildServerUpiUri(amount, orderRef);
+  return QRCode.toBuffer(uri, {
+    type: 'png',
+    width: 600,
+    margin: 4,
+    errorCorrectionLevel: 'M',
+    color: {
+      dark: '#000000',
+      light: '#ffffff'
+    }
+  });
+}
+
+async function uploadQrPngToMetaMedia(
+  phoneNumberId: string,
+  accessToken: string,
+  pngBuffer: Buffer,
+  filename = 'broomies-upi-qr.png'
+): Promise<string | null> {
+  try {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', 'image/png');
+    const blob = new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' });
+    form.append('file', blob, filename);
+
+    const res = await fetchWithTimeout(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/media`,
+      {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${accessToken}`
+        },
+        body: form as any
+      }
+    );
+    const data: any = await res.json().catch(() => ({}));
+    if (res.ok && data?.id) {
+      return String(data.id);
+    }
+    console.warn('[Meta Media Upload] Failed:', data?.error?.message || res.status);
+    return null;
+  } catch (err: any) {
+    console.warn('[Meta Media Upload] Exception:', err?.message || err);
+    return null;
+  }
+}
+
+async function uploadSamplePngForMetaTemplateHeader(
+  accessToken: string,
+  pngBuffer: Buffer
+): Promise<{ handle: string | null; error?: string }> {
+  try {
+    // 1. Resolve Meta App ID from current token
+    const appRes = await fetchWithTimeout('https://graph.facebook.com/v21.0/app?fields=id', {
+      headers: { 'Authorization': `Bearer ${accessToken}` }
+    });
+    const appData: any = await appRes.json().catch(() => ({}));
+    const appId = String(appData?.id || '').trim();
+    if (!appId) {
+      return { handle: null, error: appData?.error?.message || 'Could not resolve Meta App ID from token' };
+    }
+
+    // 2. Create Resumable Upload session
+    const sessRes = await fetchWithTimeout(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(appId)}/uploads?file_length=${pngBuffer.length}&file_type=image/png`,
+      {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${accessToken}` }
+      }
+    );
+    const sessData: any = await sessRes.json().catch(() => ({}));
+    const uploadSessionId = String(sessData?.id || '').trim();
+    if (!uploadSessionId) {
+      return { handle: null, error: sessData?.error?.message || 'Could not start Meta upload session' };
+    }
+
+    // 3. Upload binary PNG bytes to obtain header_handle (h)
+    const upRes = await fetchWithTimeout(`https://graph.facebook.com/v21.0/${uploadSessionId}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `OAuth ${accessToken}`,
+        'file_offset': '0',
+        'Content-Type': 'image/png'
+      },
+      body: new Uint8Array(pngBuffer) as any
+    });
+    const upData: any = await upRes.json().catch(() => ({}));
+    if (upRes.ok && upData?.h) {
+      return { handle: String(upData.h) };
+    }
+    return { handle: null, error: upData?.error?.message || `Upload returned HTTP ${upRes.status}` };
+  } catch (err: any) {
+    return { handle: null, error: err?.message || String(err) };
+  }
+}
+
+function formatReadableDateServer(rawDate: any): string {
+  const s = String(rawDate || '').trim();
+  if (!s) return new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  }
+  return s;
+}
+
 function resolveOrderContextForWhatsApp(meta: {
   orderId?: string;
   orderNumber?: number | string;
@@ -1531,21 +1666,35 @@ function resolveOrderContextForWhatsApp(meta: {
   );
 
   const rawItem = merged.items || merged.item_type || 'Bakery Item';
-  const rawQty = merged.quantity ? ` (${merged.quantity})` : '';
+  const rawQty = merged.quantity ? ` (Qty: ${merged.quantity})` : '';
   const items = sanitizeMetaTemplateParam(
     merged.items ? merged.items : `${rawItem}${rawQty}`,
     'Bakery Item',
     160
   );
 
-  const totalVal = Number(merged.total_amount) || 0;
+  // Cake specifications (name on cake, color, icing, tier, type)
+  const specParts: string[] = [];
+  if (merged.name_on_cake) specParts.push(`Message: "${String(merged.name_on_cake).trim()}"`);
+  if (merged.cake_color) specParts.push(`Color: ${String(merged.cake_color).trim()}`);
+  if (merged.icing_type) specParts.push(`Icing: ${String(merged.icing_type).trim()}`);
+  if (merged.cake_type) specParts.push(`${String(merged.cake_type).trim()}`);
+  if (merged.cake_tier) specParts.push(`Tier ${String(merged.cake_tier).trim()}`);
+  if (merged.remarks && specParts.length === 0) specParts.push(String(merged.remarks).trim());
+  const cakeDetails = sanitizeMetaTemplateParam(
+    specParts.length > 0 ? specParts.join(' | ') : 'Freshly Handcrafted Standard',
+    'Freshly Handcrafted Standard',
+    180
+  );
+
+  const totalVal = Math.max(0, Number(merged.total_amount) || 0);
   const pType = String(merged.payment_type || 'due').toLowerCase().trim();
-  const isPaidFull = ['full', 'full_paid', 'paid', 'cash', 'upi', 'online'].includes(pType);
+  const isPaidFull = ['full', 'full_paid', 'paid', 'paid_full', 'cash', 'upi', 'online'].includes(pType);
   const advanceVal = isPaidFull
     ? totalVal
     : pType === 'due'
       ? 0
-      : (Number(merged.advance_amount) || 0);
+      : Math.max(0, Number(merged.advance_amount) || 0);
   const remainingVal =
     merged.remaining_balance !== undefined && merged.remaining_balance !== null && merged.remaining_balance !== ''
       ? Math.max(0, Number(merged.remaining_balance) || 0)
@@ -1555,9 +1704,14 @@ function resolveOrderContextForWhatsApp(meta: {
           ? totalVal
           : Math.max(0, totalVal - advanceVal);
 
-  const deliveryDate = sanitizeMetaTemplateParam(
+  const deliveryDateRaw = sanitizeMetaTemplateParam(
     merged.delivery_date || merged.order_date,
     new Date().toISOString().split('T')[0],
+    40
+  );
+  const deliveryDateReadable = sanitizeMetaTemplateParam(
+    formatReadableDateServer(merged.delivery_date || merged.order_date),
+    deliveryDateRaw,
     40
   );
   const deliveryTime = sanitizeMetaTemplateParam(
@@ -1565,42 +1719,279 @@ function resolveOrderContextForWhatsApp(meta: {
     'Scheduled Slot',
     40
   );
-  const rawRider =
-    merged.delivery_partner && merged.delivery_partner !== 'Unassigned'
+  const deliverySlot = sanitizeMetaTemplateParam(
+    `${deliveryDateReadable} at ${deliveryTime}`,
+    `${deliveryDateRaw} (${deliveryTime})`,
+    80
+  );
+
+  const outlet = sanitizeMetaTemplateParam(merged.outlet, 'Sector 31', 80);
+  const isPickup = String(merged.delivery_type || '').toLowerCase().trim() === 'pickup';
+  const orderTypeLabel = sanitizeMetaTemplateParam(
+    isPickup ? `Store Pickup (${outlet})` : `Home Delivery (${outlet})`,
+    'Home Delivery',
+    80
+  );
+  const deliveryLocation = sanitizeMetaTemplateParam(
+    isPickup ? `${outlet} Outlet Counter` : (merged.address || `${outlet} Delivery Zone`),
+    `${outlet} Outlet`,
+    180
+  );
+
+  const rawRiderCandidate =
+    merged.delivery_partner && !['unassigned', 'none', 'null', ''].includes(String(merged.delivery_partner).toLowerCase().trim())
       ? merged.delivery_partner
-      : (merged.delivered_by || 'Broomies Express');
+      : (merged.delivered_by && !['unassigned', 'none', 'null', ''].includes(String(merged.delivered_by).toLowerCase().trim())
+          ? merged.delivered_by
+          : 'Broomies Delivery Partner');
   const riderName = sanitizeMetaTemplateParam(
-    String(rawRider).replace(/^Rider:\s*/i, ''),
-    'Broomies Express',
+    String(rawRiderCandidate).replace(/^Rider:\s*/i, ''),
+    'Broomies Delivery Partner',
     80
   );
   const otp = sanitizeMetaTemplateParam(merged.otp, '1234', 16);
-  const outlet = sanitizeMetaTemplateParam(merged.outlet, 'Sector 31', 80);
+
+  const payQuerySuffix = buildPayQuerySuffix(remainingVal, orderNumber);
+  const payLink = `${PUBLIC_PAY_BASE_URL}/pay?${payQuerySuffix}`;
+
+  const fmtAmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
 
   return {
     orderNumber,
     customerName,
     items,
-    totalAmount: String(totalVal),
-    advanceAmount: String(advanceVal),
-    remainingBalance: String(remainingVal),
-    deliveryDate,
+    cakeDetails,
+    orderTypeLabel,
+    deliveryLocation,
+    deliverySlot,
+    totalAmount: fmtAmt(totalVal),
+    advanceAmount: fmtAmt(advanceVal),
+    remainingBalance: fmtAmt(remainingVal),
+    remainingBalanceNum: remainingVal,
+    deliveryDate: deliveryDateRaw,
     deliveryTime,
     riderName,
     otp,
-    outlet
+    outlet,
+    payQuerySuffix,
+    payLink
   };
 }
 
-function buildApprovedMetaTemplateSpec(
+interface MetaTemplateSpec {
+  name: string;
+  language: string;
+  params: string[];
+  headerImageAmount?: number;
+  headerImageOrderRef?: string;
+  urlButtonSuffix?: string;
+  renderedPreview: string;
+}
+
+const BROOMIES_META_TEMPLATES_V2: Array<{
+  name: string;
+  category: 'UTILITY';
+  language: 'en_US';
+  headerType: 'TEXT' | 'IMAGE';
+  headerText?: string;
+  bodyText: string;
+  bodyExample: string[];
+  footerText: string;
+  urlButton?: { text: string; url: string; exampleUrl: string };
+}> = [
+  {
+    name: 'broomies_order_confirm_v2',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'TEXT',
+    headerText: 'Order Confirmed — Broomies Bakery',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'Thank you for ordering from *Broomies Bakery*! Your order has been confirmed.\n\n' +
+      '*Order Details*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: *{{3}}*\n' +
+      '• Cake Specs: {{4}}\n' +
+      '• Order Type: {{5}}\n' +
+      '• Delivery Slot: *{{6}}*\n' +
+      '• Address / Outlet: {{7}}\n\n' +
+      '*Payment Summary*\n' +
+      '• Total Amount: *Rs.{{8}}*\n' +
+      '• Advance Paid: Rs.{{9}}\n' +
+      '• Balance Due: *Rs.{{10}}*\n\n' +
+      'For any changes or assistance, please call *9266424088* or *9971860845*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      'Message: "Happy Birthday Aarav" | Tier 1',
+      'Home Delivery (Sector 31)',
+      '06 Dec 2026 at 05:30 PM',
+      'House 24, Sector 31, Gurugram',
+      '1200',
+      '500',
+      '700'
+    ],
+    footerText: 'Broomies Bakery • Freshly Handcrafted'
+  },
+  {
+    name: 'broomies_out_for_delivery_pay_v4',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'IMAGE',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'Your *Broomies Bakery* order is now *Out for Delivery* and on its way to you!\n\n' +
+      '*Delivery Details*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: {{3}}\n' +
+      '• Delivery Partner: *{{4}}*\n' +
+      '• Delivery Ref: *{{5}}*\n\n' +
+      '*Pending Payment*\n' +
+      '• Balance Due: *Rs.{{6}}*\n' +
+      '• Scan the QR code above with GPay, PhonePe, Paytm, or any UPI app.\n' +
+      '• Or pay online here: {{7}}\n\n' +
+      'Please keep your phone available to receive your order. For any assistance, call *9266424088*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      'Amit Kumar',
+      'BRM-4829',
+      '700',
+      'https://br-oms.ai.studio/pay?o=1052&a=700.00'
+    ],
+    footerText: 'UPI ID: rollingpinbakes.96223044@hdfcbank',
+    urlButton: {
+      text: 'Pay Balance Now',
+      url: `${PUBLIC_PAY_BASE_URL}/pay?{{1}}`,
+      exampleUrl: `${PUBLIC_PAY_BASE_URL}/pay?o=1052&a=700.00`
+    }
+  },
+  {
+    name: 'broomies_out_for_delivery_v4',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'TEXT',
+    headerText: 'Out for Delivery — Broomies Bakery',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'Your *Broomies Bakery* order is now *Out for Delivery* and on its way to you!\n\n' +
+      '*Delivery Details*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: {{3}}\n' +
+      '• Delivery Partner: *{{4}}*\n' +
+      '• Delivery Ref: *{{5}}*\n' +
+      '• Payment Status: *Paid in Full (Rs.0 Due)*\n\n' +
+      'Please keep your phone available to receive your order. For any assistance, call *9266424088*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      'Amit Kumar',
+      'BRM-4829'
+    ],
+    footerText: 'Broomies Bakery • Freshly Handcrafted'
+  },
+  {
+    name: 'broomies_order_pickup_v2',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'TEXT',
+    headerText: 'Order Ready for Pickup',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'Your *Broomies Bakery* order is freshly prepared and *ready for pickup*!\n\n' +
+      '*Pickup Details*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: *{{3}}*\n' +
+      '• Pickup Outlet: *{{4}}*\n' +
+      '• Balance Due: *Rs.{{5}}*\n\n' +
+      'Please mention your order number at the counter when collecting your order. For directions or help, call *9266424088*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      'Sector 31',
+      '700'
+    ],
+    footerText: 'Broomies Bakery • We look forward to seeing you'
+  },
+  {
+    name: 'broomies_order_delivered_v2',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'TEXT',
+    headerText: 'Order Delivered — Broomies Bakery',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'Your *Broomies Bakery* order has been *delivered successfully*!\n\n' +
+      '*Order Summary*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: {{3}}\n' +
+      '• Delivered By: {{4}}\n\n' +
+      'We hope you enjoy every delicious bite. If you need any assistance with your order, please call *9266424088*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      'Amit Kumar'
+    ],
+    footerText: 'Thank you for choosing Broomies Bakery'
+  },
+  {
+    name: 'broomies_payment_reminder_v2',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'IMAGE',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'This is a friendly payment reminder for your *Broomies Bakery* order.\n\n' +
+      '*Payment Summary*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: {{3}}\n' +
+      '• Total Amount: Rs.{{4}}\n' +
+      '• Pending Balance: *Rs.{{5}}*\n\n' +
+      'Scan the QR code above using GPay, PhonePe, Paytm, or any UPI app, or pay online here: {{6}}\n\n' +
+      'For any queries, please call *9266424088*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      '1200',
+      '700',
+      'https://br-oms.ai.studio/pay?o=1052&a=700.00'
+    ],
+    footerText: 'UPI ID: rollingpinbakes.96223044@hdfcbank',
+    urlButton: {
+      text: 'Pay Pending Amount',
+      url: `${PUBLIC_PAY_BASE_URL}/pay?{{1}}`,
+      exampleUrl: `${PUBLIC_PAY_BASE_URL}/pay?o=1052&a=700.00`
+    }
+  }
+];
+
+function buildApprovedMetaTemplateSpecs(
   type: string,
   ctx: ReturnType<typeof resolveOrderContextForWhatsApp>,
   rawMessage: string
-): { name: string; language: string; params: string[]; renderedPreview: string } {
+): { primary: MetaTemplateSpec; fallbackV1?: MetaTemplateSpec } {
   const t = (type || 'custom').toLowerCase();
 
   if (t === 'confirm') {
-    const params = [
+    const v2Params = [
+      ctx.customerName,
+      ctx.orderNumber,
+      ctx.items,
+      ctx.cakeDetails,
+      ctx.orderTypeLabel,
+      ctx.deliverySlot,
+      ctx.deliveryLocation,
+      ctx.totalAmount,
+      ctx.advanceAmount,
+      ctx.remainingBalance
+    ];
+    const v1Params = [
       ctx.orderNumber,
       ctx.items,
       ctx.totalAmount,
@@ -1610,61 +2001,213 @@ function buildApprovedMetaTemplateSpec(
       ctx.deliveryTime
     ];
     return {
-      name: 'broomies_order_confirm_v1',
-      language: 'en_US',
-      params,
-      renderedPreview: `Thank you for your order from Broomies Bakery! Your order number is #${params[0]}. Item: ${params[1]}. Total Amount: Rs.${params[2]} (Advance Paid: Rs.${params[3]}, Balance Due: Rs.${params[4]}). Scheduled Delivery: ${params[5]} at ${params[6]}. For queries call 9266424088.`
+      primary: {
+        name: 'broomies_order_confirm_v2',
+        language: 'en_US',
+        params: v2Params,
+        renderedPreview:
+          `Order Confirmed — Broomies Bakery\n\n` +
+          `Hello ${v2Params[0]},\n\n` +
+          `Thank you for ordering from Broomies Bakery! Your order has been confirmed.\n\n` +
+          `Order Details\n` +
+          `• Order No: #${v2Params[1]}\n` +
+          `• Item: ${v2Params[2]}\n` +
+          `• Cake Specs: ${v2Params[3]}\n` +
+          `• Order Type: ${v2Params[4]}\n` +
+          `• Delivery Slot: ${v2Params[5]}\n` +
+          `• Address / Outlet: ${v2Params[6]}\n\n` +
+          `Payment Summary\n` +
+          `• Total Amount: Rs.${v2Params[7]}\n` +
+          `• Advance Paid: Rs.${v2Params[8]}\n` +
+          `• Balance Due: Rs.${v2Params[9]}\n\n` +
+          `For any changes or assistance, please call 9266424088 or 9971860845.`
+      },
+      fallbackV1: {
+        name: 'broomies_order_confirm_v1',
+        language: 'en_US',
+        params: v1Params,
+        renderedPreview: `Thank you for your order from Broomies Bakery! Your order number is #${v1Params[0]}. Item: ${v1Params[1]}. Total Amount: Rs.${v1Params[2]} (Advance Paid: Rs.${v1Params[3]}, Balance Due: Rs.${v1Params[4]}). Scheduled Delivery: ${v1Params[5]} at ${v1Params[6]}. For queries call 9266424088.`
+      }
     };
   }
 
   if (t === 'dispatch') {
-    const params = [ctx.customerName, ctx.orderNumber, ctx.riderName, ctx.otp];
-    return {
+    const v1Params = [ctx.customerName, ctx.orderNumber, ctx.riderName, ctx.otp];
+    const v1Fallback: MetaTemplateSpec = {
       name: 'broomies_delivery_status_v1',
       language: 'en_US',
-      params,
-      renderedPreview: `Hi ${params[0]}, your Broomies Bakery order #${params[1]} is out for delivery with delivery partner ${params[2]}. Please share delivery pin ${params[3]} upon arrival. Thank you!`
+      params: v1Params,
+      renderedPreview: `Hi ${v1Params[0]}, your Broomies Bakery order #${v1Params[1]} is out for delivery with delivery partner ${v1Params[2]}. Please share delivery pin ${v1Params[3]} upon arrival. Thank you!`
+    };
+
+    if (ctx.remainingBalanceNum > 0) {
+      const v2PayParams = [
+        ctx.customerName,
+        ctx.orderNumber,
+        ctx.items,
+        ctx.riderName,
+        ctx.otp,
+        ctx.remainingBalance,
+        ctx.payLink
+      ];
+      return {
+        primary: {
+          name: 'broomies_out_for_delivery_pay_v4',
+          language: 'en_US',
+          params: v2PayParams,
+          headerImageAmount: ctx.remainingBalanceNum,
+          headerImageOrderRef: ctx.orderNumber,
+          urlButtonSuffix: ctx.payQuerySuffix,
+          renderedPreview:
+            `[UPI QR Code Attached — Rs.${v2PayParams[5]}]\n\n` +
+            `Hello ${v2PayParams[0]},\n\n` +
+            `Your Broomies Bakery order is now Out for Delivery and on its way to you!\n\n` +
+            `Delivery Details\n` +
+            `• Order No: #${v2PayParams[1]}\n` +
+            `• Item: ${v2PayParams[2]}\n` +
+            `• Delivery Partner: ${v2PayParams[3]}\n` +
+            `• Delivery Ref: ${v2PayParams[4]}\n\n` +
+            `Pending Payment\n` +
+            `• Balance Due: Rs.${v2PayParams[5]}\n` +
+            `• Scan the QR code above with GPay, PhonePe, Paytm, or any UPI app.\n` +
+            `• Or pay online here: ${v2PayParams[6]}\n\n` +
+            `UPI ID: ${MERCHANT_UPI_ID}`
+        },
+        fallbackV1: v1Fallback
+      };
+    }
+
+    const v2PaidParams = [
+      ctx.customerName,
+      ctx.orderNumber,
+      ctx.items,
+      ctx.riderName,
+      ctx.otp
+    ];
+    return {
+      primary: {
+        name: 'broomies_out_for_delivery_v4',
+        language: 'en_US',
+        params: v2PaidParams,
+        renderedPreview:
+          `Out for Delivery — Broomies Bakery\n\n` +
+          `Hello ${v2PaidParams[0]},\n\n` +
+          `Your Broomies Bakery order is now Out for Delivery and on its way to you!\n\n` +
+          `Delivery Details\n` +
+          `• Order No: #${v2PaidParams[1]}\n` +
+          `• Item: ${v2PaidParams[2]}\n` +
+          `• Delivery Partner: ${v2PaidParams[3]}\n` +
+          `• Delivery Ref: ${v2PaidParams[4]}\n` +
+          `• Payment Status: Paid in Full (Rs.0 Due)`
+      },
+      fallbackV1: v1Fallback
     };
   }
 
   if (t === 'pickup') {
     const params = [ctx.customerName, ctx.orderNumber, ctx.items, ctx.outlet, ctx.remainingBalance];
     return {
-      name: 'broomies_order_pickup_v1',
-      language: 'en_US',
-      params,
-      renderedPreview: `Hi ${params[0]}, your Broomies Bakery pickup order #${params[1]} (${params[2]}) is ready for pickup at our ${params[3]} outlet. Remaining balance due: Rs.${params[4]}. Thank you!`
+      primary: {
+        name: 'broomies_order_pickup_v2',
+        language: 'en_US',
+        params,
+        renderedPreview:
+          `Order Ready for Pickup\n\n` +
+          `Hello ${params[0]},\n\n` +
+          `Your Broomies Bakery order is freshly prepared and ready for pickup!\n\n` +
+          `Pickup Details\n` +
+          `• Order No: #${params[1]}\n` +
+          `• Item: ${params[2]}\n` +
+          `• Pickup Outlet: ${params[3]}\n` +
+          `• Balance Due: Rs.${params[4]}`
+      },
+      fallbackV1: {
+        name: 'broomies_order_pickup_v1',
+        language: 'en_US',
+        params,
+        renderedPreview: `Hi ${params[0]}, your Broomies Bakery pickup order #${params[1]} (${params[2]}) is ready for pickup at our ${params[3]} outlet. Remaining balance due: Rs.${params[4]}. Thank you!`
+      }
     };
   }
 
   if (t === 'delivered') {
-    const params = [ctx.customerName, ctx.orderNumber];
+    const v2Params = [ctx.customerName, ctx.orderNumber, ctx.items, ctx.riderName];
+    const v1Params = [ctx.customerName, ctx.orderNumber];
     return {
-      name: 'broomies_order_delivered_v1',
-      language: 'en_US',
-      params,
-      renderedPreview: `Hi ${params[0]}, your Broomies Bakery order #${params[1]} has been delivered successfully! Thank you for choosing Broomies Bakery. For any assistance call 9266424088.`
+      primary: {
+        name: 'broomies_order_delivered_v2',
+        language: 'en_US',
+        params: v2Params,
+        renderedPreview:
+          `Order Delivered — Broomies Bakery\n\n` +
+          `Hello ${v2Params[0]},\n\n` +
+          `Your Broomies Bakery order has been delivered successfully!\n\n` +
+          `Order Summary\n` +
+          `• Order No: #${v2Params[1]}\n` +
+          `• Item: ${v2Params[2]}\n` +
+          `• Delivered By: ${v2Params[3]}`
+      },
+      fallbackV1: {
+        name: 'broomies_order_delivered_v1',
+        language: 'en_US',
+        params: v1Params,
+        renderedPreview: `Hi ${v1Params[0]}, your Broomies Bakery order #${v1Params[1]} has been delivered successfully! Thank you for choosing Broomies Bakery. For any assistance call 9266424088.`
+      }
     };
   }
 
   if (t === 'reminder') {
-    const params = [ctx.customerName, ctx.orderNumber, ctx.remainingBalance];
-    return {
+    const v1Params = [ctx.customerName, ctx.orderNumber, ctx.remainingBalance];
+    const v1Fallback: MetaTemplateSpec = {
       name: 'broomies_payment_reminder_v1',
       language: 'en_US',
-      params,
-      renderedPreview: `Hi ${params[0]}, friendly reminder for your Broomies Bakery order #${params[1]}. Remaining balance due is Rs.${params[2]}. Please pay via UPI or Cash on delivery. Thank you!`
+      params: v1Params,
+      renderedPreview: `Hi ${v1Params[0]}, friendly reminder for your Broomies Bakery order #${v1Params[1]}. Remaining balance due is Rs.${v1Params[2]}. Please pay via UPI or Cash on delivery. Thank you!`
     };
+    if (ctx.remainingBalanceNum > 0) {
+      const v2Params = [
+        ctx.customerName,
+        ctx.orderNumber,
+        ctx.items,
+        ctx.totalAmount,
+        ctx.remainingBalance,
+        ctx.payLink
+      ];
+      return {
+        primary: {
+          name: 'broomies_payment_reminder_v2',
+          language: 'en_US',
+          params: v2Params,
+          headerImageAmount: ctx.remainingBalanceNum,
+          headerImageOrderRef: ctx.orderNumber,
+          urlButtonSuffix: ctx.payQuerySuffix,
+          renderedPreview:
+            `[UPI QR Code Attached — Rs.${v2Params[4]}]\n\n` +
+            `Hello ${v2Params[0]},\n\n` +
+            `This is a friendly payment reminder for your Broomies Bakery order.\n\n` +
+            `Payment Summary\n` +
+            `• Order No: #${v2Params[1]}\n` +
+            `• Item: ${v2Params[2]}\n` +
+            `• Total Amount: Rs.${v2Params[3]}\n` +
+            `• Pending Balance: Rs.${v2Params[4]}\n\n` +
+            `Pay online here: ${v2Params[5]}\nUPI ID: ${MERCHANT_UPI_ID}`
+        },
+        fallbackV1: v1Fallback
+      };
+    }
+    return { primary: v1Fallback };
   }
 
   // Generic / custom / live test — uses APPROVED utility template broomies_order_notification_v1 so new numbers ALWAYS receive it!
   const cleanBody = sanitizeMetaTemplateParam(rawMessage, 'Order update from Broomies Bakery.', 850);
   const params = [ctx.customerName, cleanBody];
   return {
-    name: 'broomies_order_notification_v1',
-    language: 'en_US',
-    params,
-    renderedPreview: `Hello ${params[0]}, here is an update regarding your Broomies Bakery order:\n\n${params[1]}\n\nFor assistance, call 9266424088.`
+    primary: {
+      name: 'broomies_order_notification_v1',
+      language: 'en_US',
+      params,
+      renderedPreview: `Hello ${params[0]}, here is an update regarding your Broomies Bakery order:\n\n${params[1]}\n\nFor assistance, call 9266424088.`
+    }
   };
 }
 
@@ -1714,7 +2257,7 @@ async function dispatchViaExternalGateway(
     }
 
     const ctx = resolveOrderContextForWhatsApp(meta);
-    const primarySpec = buildApprovedMetaTemplateSpec(meta.type || 'custom', ctx, message);
+    const { primary: primarySpec, fallbackV1 } = buildApprovedMetaTemplateSpecs(meta.type || 'custom', ctx, message);
 
     const postMetaMessage = async (bodyPayload: any) => {
       const res = await fetchWithTimeout(
@@ -1732,25 +2275,61 @@ async function dispatchViaExternalGateway(
       return { res, data };
     };
 
-    const makeTemplatePayload = (spec: { name: string; language: string; params: string[] }) => ({
-      messaging_product: 'whatsapp',
-      recipient_type: 'individual',
-      to: recipientPhone,
-      type: 'template',
-      template: {
-        name: spec.name,
-        language: { code: spec.language },
-        components: [
-          {
-            type: 'body',
-            parameters: spec.params.map((p) => ({ type: 'text', text: String(p) }))
-          }
-        ]
-      }
-    });
+    const buildTemplatePayload = async (spec: MetaTemplateSpec) => {
+      const components: any[] = [];
 
-    // Attempt 1: Exact approved Meta Utility Template for this order event
-    let attempt = await postMetaMessage(makeTemplatePayload(primarySpec));
+      // Attach dynamic exact-amount UPI QR PNG header when required by template
+      if (spec.headerImageAmount && spec.headerImageAmount > 0) {
+        const pngBuf = await generateUpiQrPngBuffer(spec.headerImageAmount, spec.headerImageOrderRef);
+        const uploadedMediaId = await uploadQrPngToMetaMedia(
+          phoneNumberId,
+          accessToken,
+          pngBuf,
+          `broomies-order-${spec.headerImageOrderRef || 'pay'}-qr.png`
+        );
+        if (uploadedMediaId) {
+          components.push({
+            type: 'header',
+            parameters: [{ type: 'image', image: { id: uploadedMediaId } }]
+          });
+        } else {
+          const qrUrl = `${PUBLIC_PAY_BASE_URL}/api/upi-qr.png?${buildPayQuerySuffix(spec.headerImageAmount, spec.headerImageOrderRef)}`;
+          components.push({
+            type: 'header',
+            parameters: [{ type: 'image', image: { link: qrUrl } }]
+          });
+        }
+      }
+
+      components.push({
+        type: 'body',
+        parameters: spec.params.map((p) => ({ type: 'text', text: String(p) }))
+      });
+
+      if (spec.urlButtonSuffix) {
+        components.push({
+          type: 'button',
+          sub_type: 'url',
+          index: '0',
+          parameters: [{ type: 'text', text: spec.urlButtonSuffix }]
+        });
+      }
+
+      return {
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: recipientPhone,
+        type: 'template',
+        template: {
+          name: spec.name,
+          language: { code: spec.language },
+          components
+        }
+      };
+    };
+
+    // Attempt 1: Premium v2 Meta Utility Template (with dynamic UPI QR header & Pay button where applicable)
+    let attempt = await postMetaMessage(await buildTemplatePayload(primarySpec));
     if (attempt.res.ok && attempt.data?.messages?.[0]?.id) {
       return {
         success: true,
@@ -1771,10 +2350,29 @@ async function dispatchViaExternalGateway(
       : `HTTP ${attempt.res.status}`;
     console.warn(`[Meta Template Warning] Primary template "${primarySpec.name}" failed for +${recipientPhone}:`, primaryTemplateError);
 
+    // Attempt 1B: Seamless fallback to already-APPROVED v1 template if v2 is still under Meta review
+    if (fallbackV1 && fallbackV1.name !== primarySpec.name) {
+      const v1Attempt = await postMetaMessage(await buildTemplatePayload(fallbackV1));
+      if (v1Attempt.res.ok && v1Attempt.data?.messages?.[0]?.id) {
+        return {
+          success: true,
+          sentVia: `Meta Cloud API (Template: ${fallbackV1.name})`,
+          deliveryMode: 'template_fallback',
+          templateName: fallbackV1.name,
+          templateLanguage: fallbackV1.language,
+          templateParams: fallbackV1.params,
+          renderedTemplateText: fallbackV1.renderedPreview,
+          metaMessageId: v1Attempt.data.messages[0].id,
+          templateError: `v2 template "${primarySpec.name}" pending/unavailable (${primaryTemplateError}); delivered cleanly via approved "${fallbackV1.name}".`,
+          gatewayResponse: v1Attempt.data
+        };
+      }
+    }
+
     // Attempt 2: Fallback to APPROVED generic utility template (broomies_order_notification_v1) so brand new numbers STILL receive it!
     if (primarySpec.name !== 'broomies_order_notification_v1') {
-      const fallbackSpec = buildApprovedMetaTemplateSpec('custom', ctx, message);
-      const fbAttempt = await postMetaMessage(makeTemplatePayload(fallbackSpec));
+      const { primary: fallbackSpec } = buildApprovedMetaTemplateSpecs('custom', ctx, message);
+      const fbAttempt = await postMetaMessage(await buildTemplatePayload(fallbackSpec));
       if (fbAttempt.res.ok && fbAttempt.data?.messages?.[0]?.id) {
         return {
           success: true,
@@ -2459,6 +3057,197 @@ apiRouter.post('/whatsapp/submit-template', async (req, res) => {
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message || String(err) });
+  }
+});
+
+// GET /api/upi-qr.png - Generate crisp 600x600 UPI QR PNG for exact pending order amount
+apiRouter.get('/upi-qr.png', async (req, res) => {
+  try {
+    const rawAmount = Number(req.query.a ?? req.query.am ?? req.query.amount);
+    const amount = Number.isFinite(rawAmount) && rawAmount >= 0.01 && rawAmount <= 500000 ? rawAmount : 1;
+    const orderRef = String(req.query.o ?? req.query.order ?? '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
+    const pngBuf = await generateUpiQrPngBuffer(amount, orderRef);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(pngBuf);
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to generate UPI QR image' });
+  }
+});
+
+// POST /api/whatsapp/sync-v2-templates - Submit & verify all Broomies v2 spacious Utility templates on Meta WABA
+apiRouter.post('/whatsapp/sync-v2-templates', async (_req, res) => {
+  try {
+    const cfg = getWhatsAppConfig();
+    const gw = cfg?.gatewayConfig || {};
+    const phoneNumberId = String(gw.metaPhoneNumberId || '').trim();
+    const accessToken = String(gw.metaAccessToken || '').trim();
+    if (!phoneNumberId || !accessToken) {
+      return res.status(400).json({ success: false, error: 'Meta Cloud API credentials not configured.' });
+    }
+
+    const wabaId = await resolveWabaId(phoneNumberId, accessToken);
+
+    // Fetch existing templates on Meta WABA first so we don't duplicate already approved/pending ones
+    const listRes = await fetchWithTimeout(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(wabaId)}/message_templates?fields=name,status,language,category,rejected_reason&limit=100`,
+      { headers: { 'Authorization': `Bearer ${accessToken}` } }
+    );
+    const listData: any = await listRes.json().catch(() => ({}));
+    const existingList: any[] = Array.isArray(listData?.data) ? listData.data : [];
+    const existingByName = new Map<string, any>();
+    for (const item of existingList) {
+      if (item?.name) existingByName.set(String(item.name), item);
+    }
+
+    // Clean up obsolete rejected draft templates from earlier iterations so Meta WABA stays tidy
+    const obsoleteRejectedNames = [
+      'broomies_out_for_delivery_v2',
+      'broomies_out_for_delivery_pay_v2',
+      'broomies_out_for_delivery_v3',
+      'broomies_out_for_delivery_pay_v3'
+    ];
+    for (const oldName of obsoleteRejectedNames) {
+      const oldTpl = existingByName.get(oldName);
+      if (oldTpl && String(oldTpl.status).toUpperCase() === 'REJECTED') {
+        await fetchWithTimeout(
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(wabaId)}/message_templates?name=${encodeURIComponent(oldName)}`,
+          {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${accessToken}` }
+          }
+        ).catch(() => {});
+      }
+    }
+
+    // Lazily upload sample UPI QR PNG via Meta Resumable Upload API once if any IMAGE-header template needs submission
+    let cachedHeaderHandle: string | null = null;
+    let headerUploadErr: string | undefined;
+
+    const results: Array<{
+      name: string;
+      action: string;
+      status: string;
+      id?: string;
+      rejected_reason?: string;
+      error?: string;
+    }> = [];
+
+    for (const tpl of BROOMIES_META_TEMPLATES_V2) {
+      const existing = existingByName.get(tpl.name);
+      if (existing && (existing.status === 'APPROVED' || existing.status === 'PENDING' || existing.status === 'IN_APPEAL')) {
+        results.push({
+          name: tpl.name,
+          action: 'already_exists',
+          status: String(existing.status),
+          id: existing.id
+        });
+        continue;
+      }
+
+      // Build Meta template components
+      const components: any[] = [];
+      if (tpl.headerType === 'IMAGE') {
+        if (!cachedHeaderHandle && !headerUploadErr) {
+          const samplePng = await generateUpiQrPngBuffer(700, '1052');
+          const up = await uploadSamplePngForMetaTemplateHeader(accessToken, samplePng);
+          cachedHeaderHandle = up.handle;
+          headerUploadErr = up.error;
+        }
+        if (!cachedHeaderHandle) {
+          results.push({
+            name: tpl.name,
+            action: 'failed',
+            status: 'UPLOAD_ERROR',
+            error: `Could not upload sample QR image handle for Meta template header: ${headerUploadErr || 'Unknown upload error'}`
+          });
+          continue;
+        }
+        components.push({
+          type: 'HEADER',
+          format: 'IMAGE',
+          example: {
+            header_handle: [cachedHeaderHandle]
+          }
+        });
+      } else if (tpl.headerType === 'TEXT' && tpl.headerText) {
+        components.push({
+          type: 'HEADER',
+          format: 'TEXT',
+          text: tpl.headerText
+        });
+      }
+
+      components.push({
+        type: 'BODY',
+        text: tpl.bodyText,
+        example: {
+          body_text: [tpl.bodyExample]
+        }
+      });
+
+      if (tpl.footerText) {
+        components.push({
+          type: 'FOOTER',
+          text: tpl.footerText
+        });
+      }
+
+      if (tpl.urlButton) {
+        components.push({
+          type: 'BUTTONS',
+          buttons: [
+            {
+              type: 'URL',
+              text: tpl.urlButton.text,
+              url: tpl.urlButton.url,
+              example: [tpl.urlButton.exampleUrl]
+            }
+          ]
+        });
+      }
+
+      const submitRes = await fetchWithTimeout(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(wabaId)}/message_templates`,
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            name: tpl.name,
+            language: tpl.language,
+            category: tpl.category,
+            components
+          })
+        }
+      );
+      const submitData: any = await submitRes.json().catch(() => ({}));
+      if (submitRes.ok && submitData?.id) {
+        results.push({
+          name: tpl.name,
+          action: 'submitted',
+          status: String(submitData.status || 'PENDING'),
+          id: String(submitData.id)
+        });
+      } else {
+        results.push({
+          name: tpl.name,
+          action: 'failed',
+          status: 'ERROR',
+          error: submitData?.error?.error_user_msg || submitData?.error?.message || `HTTP ${submitRes.status}`
+        });
+      }
+    }
+
+    return res.json({
+      success: true,
+      wabaId,
+      results
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
   }
 });
 
@@ -4705,6 +5494,211 @@ apiRouter.delete('/:collection/:id', async (req, res) => {
     res.json({ success: true, deletedIds: Array.from(idsToDelete), engine: 'broomies_realtime_db' });
   } catch (error: any) {
     res.status(500).json({ error: error.message || String(error) });
+  }
+});
+
+// GET /pay - Mobile-first HTTPS UPI Payment Page for WhatsApp Delivery & Reminder Links
+app.get('/pay', async (req, res) => {
+  try {
+    const rawOrder = String(req.query.o ?? req.query.order ?? '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
+    const rawAmount = Number(req.query.a ?? req.query.am ?? req.query.amount);
+    const validAmount = Number.isFinite(rawAmount) && rawAmount >= 0.01 && rawAmount <= 500000 ? rawAmount : 0;
+
+    // Optionally enrich order title from in-memory orders cache (safe display only, never leaks PII like phone/address)
+    let itemLabel = '';
+    if (rawOrder && cache['orders']?.map) {
+      const targetNum = Number(rawOrder);
+      if (targetNum > 0) {
+        for (const ord of cache['orders'].map.values()) {
+          if (Number(ord?.order_number) === targetNum) {
+            itemLabel = String(ord?.item_type || '').slice(0, 80);
+            break;
+          }
+        }
+      }
+    }
+
+    const amountStr = validAmount > 0
+      ? (Number.isInteger(validAmount) ? validAmount.toLocaleString('en-IN') : validAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))
+      : '';
+    const upiUri = validAmount > 0
+      ? buildServerUpiUri(validAmount, rawOrder)
+      : `upi://pay?pa=${MERCHANT_UPI_ID}&pn=${encodeURIComponent(MERCHANT_PAYEE_NAME)}&cu=INR&tn=${encodeURIComponent(rawOrder ? `Order ${rawOrder} Broomies` : 'Broomies Bakery Order')}`;
+
+    const qrDataUrl = await QRCode.toDataURL(upiUri, {
+      width: 320,
+      margin: 3,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#000000', light: '#ffffff' }
+    });
+
+    const safeOrder = escapeHtmlSafe(rawOrder);
+    const safeItem = escapeHtmlSafe(itemLabel);
+    const safeAmount = escapeHtmlSafe(amountStr);
+    const safeUpiUri = escapeHtmlSafe(upiUri);
+    const safeVpa = escapeHtmlSafe(MERCHANT_UPI_ID);
+    const safePayee = escapeHtmlSafe(MERCHANT_PAYEE_NAME);
+
+    // Build Android intent URLs for popular Indian UPI apps with clean fallback to generic upi://pay
+    const upiQuery = upiUri.replace(/^upi:\/\/pay\?/, '');
+    const gpayIntent = escapeHtmlSafe(`tez://upi/pay?${upiQuery}`);
+    const phonePeIntent = escapeHtmlSafe(`phonepe://pay?${upiQuery}`);
+    const paytmIntent = escapeHtmlSafe(`paytmmp://pay?${upiQuery}`);
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pay Broomies Bakery${safeOrder ? ` — Order #${safeOrder}` : ''}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: #0b1120;
+      color: #f8fafc;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 24px;
+      padding: 24px 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      text-align: center;
+    }
+    .brand { font-size: 13px; font-weight: 800; letter-spacing: 1.4px; color: #f43f5e; text-transform: uppercase; }
+    .title { font-size: 20px; font-weight: 900; color: #fff; margin-top: 6px; }
+    .sub { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+    .amt-box {
+      margin: 18px 0 16px;
+      padding: 14px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 16px;
+    }
+    .amt-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: #94a3b8; font-weight: 700; }
+    .amt-val { font-size: 34px; font-weight: 900; color: #34d399; margin-top: 2px; }
+    .qr-wrap {
+      background: #ffffff;
+      border-radius: 18px;
+      padding: 12px;
+      display: inline-block;
+      margin: 4px auto 14px;
+    }
+    .qr-wrap img { width: 220px; height: 220px; display: block; }
+    .btn-primary {
+      display: block;
+      width: 100%;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: #10b981;
+      color: #022c22;
+      font-weight: 900;
+      font-size: 15px;
+      text-decoration: none;
+      margin-bottom: 10px;
+    }
+    .app-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+    .app-btn {
+      display: block;
+      padding: 10px 8px;
+      border-radius: 12px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      color: #e2e8f0;
+      font-size: 12px;
+      font-weight: 800;
+      text-decoration: none;
+    }
+    .vpa-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-top: 6px;
+    }
+    .vpa-text { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #cbd5e1; word-break: break-all; text-align: left; }
+    .copy-btn {
+      background: #334155;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 11px;
+      font-weight: 800;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .foot { font-size: 11px; color: #64748b; margin-top: 14px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">Broomies Bakery</div>
+    <div class="title">${safeOrder ? `Order #${safeOrder} Payment` : 'Order UPI Payment'}</div>
+    ${safeItem ? `<div class="sub">${safeItem}</div>` : `<div class="sub">${safePayee}</div>`}
+
+    ${safeAmount ? `
+      <div class="amt-box">
+        <div class="amt-label">Pending Balance Due</div>
+        <div class="amt-val">&#8377;${safeAmount}</div>
+      </div>
+    ` : ''}
+
+    <div class="qr-wrap">
+      <img src="${qrDataUrl}" alt="Scan UPI QR Code" />
+    </div>
+
+    <a href="${safeUpiUri}" class="btn-primary">
+      Pay ${safeAmount ? `&#8377;${safeAmount} ` : ''}with Any UPI App
+    </a>
+
+    <div class="app-grid">
+      <a href="${gpayIntent}" class="app-btn">GPay</a>
+      <a href="${phonePeIntent}" class="app-btn">PhonePe</a>
+      <a href="${paytmIntent}" class="app-btn">Paytm</a>
+    </div>
+
+    <div class="vpa-row">
+      <div class="vpa-text" id="upiId">${safeVpa}</div>
+      <button type="button" class="copy-btn" onclick="copyUpi()">Copy UPI</button>
+    </div>
+
+    <div class="foot">
+      Payee: <strong>${safePayee}</strong><br/>
+      Scan QR or tap any UPI app above to complete payment.<br/>
+      Need help? Call <strong>9266424088</strong>
+    </div>
+  </div>
+  <script>
+    function copyUpi() {
+      var v = document.getElementById('upiId').textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(v).then(function() {
+          var b = document.querySelector('.copy-btn');
+          if (b) { b.textContent = 'Copied!'; setTimeout(function(){ b.textContent = 'Copy UPI'; }, 1600); }
+        });
+      }
+    }
+  </script>
+</body>
+</html>`);
+  } catch (err: any) {
+    return res.status(500).type('text/plain').send('Unable to load payment page.');
   }
 });
 

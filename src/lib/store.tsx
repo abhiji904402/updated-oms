@@ -922,11 +922,16 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [checkWhatsAppStatus]);
 
   const FALLBACK_WA_TEMPLATES: Record<string, string> = {
-    confirm: 'Hello {customer_name}! Your Broomies Bakery order #{order_number} has been received. Items: {items}. Total: ₹{total_amount}. Delivery Date: {delivery_date}. Thank you!',
-    dispatch: 'Hi {customer_name}! Your Broomies Bakery order #{order_number} is out for delivery with rider {rider_name}. Delivery Time: {delivery_time}. Please share OTP {otp} upon delivery. Thank you!',
-    delivered: 'Dear {customer_name}, your Broomies Bakery order #{order_number} has been delivered successfully. Thank you for choosing Broomies Bakery!',
-    reminder: 'Hi {customer_name}, friendly reminder for your Broomies Bakery order #{order_number}. Remaining due amount: ₹{remaining_balance}. Please pay on delivery.',
-    pickup: 'Hi {customer_name}, great news! Your Broomies Bakery Pickup order #{order_number} ({items}) is ready for pickup at our {outlet} outlet. Remaining balance due: ₹{remaining_balance}.'
+    confirm:
+      'Hello {customer_name},\n\nThank you for ordering from *Broomies Bakery*! Your order has been confirmed.\n\n*Order Details*\n• Order No: *#{order_number}*\n• Item: *{items}*\n• Delivery Slot: *{delivery_date} at {delivery_time}*\n• Address / Outlet: {address}\n\n*Payment Summary*\n• Total Amount: *₹{total_amount}*\n• Advance Paid: ₹{advance_amount}\n• Balance Due: *₹{remaining_balance}*\n\nFor assistance, call *9266424088* or *9971860845*.',
+    dispatch:
+      'Hello {customer_name},\n\nYour *Broomies Bakery* order is now *Out for Delivery*!\n\n*Delivery Details*\n• Order No: *#{order_number}*\n• Item: {items}\n• Delivery Boy: *{rider_name}*\n• Delivery OTP: *{otp}*\n• Balance Due: *₹{remaining_balance}*\n\nPlease share the Delivery OTP with your rider upon arrival. For help, call *9266424088*.',
+    delivered:
+      'Hello {customer_name},\n\nYour *Broomies Bakery* order *#{order_number}* ({items}) has been *delivered successfully*!\n\nWe hope you enjoy every delicious bite. For any assistance, call *9266424088*.',
+    reminder:
+      'Hello {customer_name},\n\nFriendly payment reminder for your *Broomies Bakery* order *#{order_number}* ({items}).\n\n• Total Amount: ₹{total_amount}\n• Pending Balance: *₹{remaining_balance}*\n\nPlease pay via UPI (`rollingpinbakes.96223044@hdfcbank`) or Cash on delivery. Thank you!',
+    pickup:
+      'Hello {customer_name},\n\nYour *Broomies Bakery* order is freshly prepared and *ready for pickup*!\n\n*Pickup Details*\n• Order No: *#{order_number}*\n• Item: *{items}*\n• Pickup Outlet: *{outlet}*\n• Balance Due: *₹{remaining_balance}*\n\nFor directions or help, call *9266424088*.'
   };
 
   // Trigger WhatsApp background automation (with Outbox auto-queueing on disconnect)
@@ -983,7 +988,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const riderName = (order.delivery_partner && order.delivery_partner !== 'Unassigned'
         ? order.delivery_partner
-        : (order.delivered_by || 'Broomies Express')).replace(/^Rider:\s*/i, '').trim();
+        : (order.delivered_by || 'Broomies Delivery Partner')).replace(/^Rider:\s*/i, '').trim();
 
       const itemDetails = `${order.item_type || 'Bakery Item'}${order.quantity ? ` (${order.quantity})` : ''}`;
       const rendered = rawTemplate
@@ -1000,8 +1005,8 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .replace(/{remaining_balance}/g, String(remainingVal))
         .replace(/{delivery_date}/g, order.delivery_date || order.order_date || 'Today')
         .replace(/{delivery_time}/g, formatTo12Hour(order.delivery_time_expected || order.order_time) || '06:00 PM')
-        .replace(/{rider_name}/g, riderName || 'Broomies Express')
-        .replace(/{delivery_partner}/g, riderName || 'Broomies Express')
+        .replace(/{rider_name}/g, riderName || 'Broomies Delivery Partner')
+        .replace(/{delivery_partner}/g, riderName || 'Broomies Delivery Partner')
         .replace(/{otp}/g, order.otp || '1234')
         .replace(/{address}/g, order.address || order.delivery_address || 'In-Store Pickup');
 
@@ -1021,6 +1026,14 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             items: itemDetails,
             item_type: order.item_type,
             quantity: order.quantity,
+            name_on_cake: order.name_on_cake,
+            cake_color: order.cake_color,
+            icing_type: order.icing_type,
+            cake_type: order.cake_type,
+            cake_tier: order.cake_tier,
+            remarks: order.remarks,
+            delivery_type: order.delivery_type,
+            address: order.address || order.delivery_address,
             total_amount: totalVal,
             advance_amount: advanceVal,
             remaining_balance: remainingVal,
@@ -1028,6 +1041,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             delivery_date: order.delivery_date || order.order_date,
             delivery_time_expected: order.delivery_time_expected || order.order_time,
             delivery_partner: riderName,
+            delivered_by: order.delivered_by,
             otp: order.otp,
             outlet: order.outlet
           }

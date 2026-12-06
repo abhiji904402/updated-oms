@@ -166,10 +166,33 @@ export const WhatsAppAutomationPage: React.FC = () => {
     }
   };
 
+  const [isSyncingV2Templates, setIsSyncingV2Templates] = useState<boolean>(false);
+
+  const handleSyncV2TemplatesToMeta = async () => {
+    setIsSyncingV2Templates(true);
+    try {
+      const res = await fetch('/api/whatsapp/sync-v2-templates', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        const list = Array.isArray(data.results) ? data.results : [];
+        const approvedCount = list.filter((r: any) => r.status === 'APPROVED').length;
+        const pendingCount = list.filter((r: any) => r.status === 'PENDING').length;
+        showNotification(`Meta v2 Templates synced: ${approvedCount} APPROVED, ${pendingCount} PENDING review.`);
+        await handleFetchMetaTemplatesStatus();
+      } else {
+        showNotification(data.error || 'Could not sync v2 templates with Meta.');
+      }
+    } catch {
+      showNotification('Network error syncing v2 templates with Meta.');
+    } finally {
+      setIsSyncingV2Templates(false);
+    }
+  };
+
   const handleSubmitTemplateToMeta = async () => {
     setIsSubmittingMeta(true);
     try {
-      const templateName = `broomies_${activeTemplateKey}_v1`;
+      const templateName = `broomies_${activeTemplateKey}_v2`;
       const textContent = templatesDraft[activeTemplateKey];
       const res = await fetch('/api/whatsapp/submit-template', {
         method: 'POST',
@@ -1974,15 +1997,26 @@ export const WhatsAppAutomationPage: React.FC = () => {
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
                 <span>Meta WABA Templates Approval Status ({metaTemplatesList.length})</span>
               </div>
-              <button
-                type="button"
-                onClick={handleFetchMetaTemplatesStatus}
-                disabled={isCheckingMetaTemplates}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingMetaTemplates ? 'animate-spin' : ''}`} />
-                <span>Check Meta Status</span>
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleSyncV2TemplatesToMeta}
+                  disabled={isSyncingV2Templates}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <ShieldCheck className={`w-3.5 h-3.5 ${isSyncingV2Templates ? 'animate-pulse' : ''}`} />
+                  <span>{isSyncingV2Templates ? 'Submitting v2 to Meta...' : 'Submit / Verify All v2 Templates'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleFetchMetaTemplatesStatus}
+                  disabled={isCheckingMetaTemplates}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCheckingMetaTemplates ? 'animate-spin' : ''}`} />
+                  <span>Check Meta Status</span>
+                </button>
+              </div>
             </div>
             {metaTemplatesList.length === 0 ? (
               <p className="text-xs text-slate-400">

@@ -1,5 +1,58 @@
+import QRCode from 'qrcode';
 import { Order } from '../types';
 import { formatTo12Hour } from './timeUtils';
+
+const MERCHANT_UPI_ID = 'rollingpinbakes.96223044@hdfcbank';
+const MERCHANT_PAYEE_NAME = 'Rolling Pin Bakes';
+
+function getOrderPendingAmount(o: Order): number {
+  const pType = String(o.payment_type || '').toLowerCase().trim();
+  const totalVal = Math.max(0, Number(o.total_amount) || 0);
+  const advanceVal = Math.max(0, Number(o.advance_amount) || 0);
+  const isPaidFull = pType === 'paid' || pType === 'full' || pType === 'paid_full';
+  if (isPaidFull) return 0;
+
+  if (typeof o.remaining_balance === 'number' && !Number.isNaN(o.remaining_balance)) {
+    if (pType === 'due' && o.remaining_balance <= 0 && totalVal > 0 && advanceVal <= 0) {
+      return Number(totalVal.toFixed(2));
+    }
+    return Number(Math.max(0, o.remaining_balance).toFixed(2));
+  }
+
+  return Number(Math.max(0, totalVal - advanceVal).toFixed(2));
+}
+
+function buildUpiPaymentUri(amount: number, orderNumber?: number | string): string {
+  const am = amount.toFixed(2);
+  const cleanOrderRef = String(orderNumber ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 20);
+  const note = cleanOrderRef ? `Order ${cleanOrderRef} Broomies` : 'Broomies Bakery Order';
+  return `upi://pay?pa=${MERCHANT_UPI_ID}&pn=${encodeURIComponent(MERCHANT_PAYEE_NAME)}&am=${am}&cu=INR&tn=${encodeURIComponent(note)}`;
+}
+
+function renderThermalQrSvg(payload: string): string {
+  try {
+    const qr = QRCode.create(payload, { errorCorrectionLevel: 'M' });
+    const size = qr.modules.size;
+    const margin = 3;
+    const total = size + margin * 2;
+    let pathData = '';
+
+    for (let row = 0; row < size; row++) {
+      for (let col = 0; col < size; col++) {
+        if (qr.modules.get(row, col)) {
+          const x = col + margin;
+          const y = row + margin;
+          pathData += `M${x},${y}h1v1h-1z`;
+        }
+      }
+    }
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="156" height="156" shape-rendering="crispEdges" class="upi-qr-svg" role="img" aria-label="UPI Payment QR"><rect width="${total}" height="${total}" fill="#ffffff"/><path d="${pathData}" fill="#000000"/></svg>`;
+  } catch (err) {
+    console.error('Failed to generate UPI QR code:', err);
+    return '';
+  }
+}
 
 export function printThermalReceipts(orders: Order[]) {
   if (!orders || orders.length === 0) return;
@@ -16,6 +69,12 @@ export function printThermalReceipts(orders: Order[]) {
 
         const imageUrl = (o.item_image_url || o.delivery_photo_url || '').trim();
         const hasValidImage = imageUrl.length > 5 && imageUrl !== '[image]' && !imageUrl.includes('photo-1578985545062-69928b1d9587');
+
+        const pendingAmount = getOrderPendingAmount(o);
+        const pendingFormatted = Number.isInteger(pendingAmount)
+          ? pendingAmount.toLocaleString('en-IN')
+          : pendingAmount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const upiQrSvg = pendingAmount > 0 ? renderThermalQrSvg(buildUpiPaymentUri(pendingAmount, o.order_number)) : '';
 
         const isLast = index === orders.length - 1;
 
@@ -111,7 +170,7 @@ export function printThermalReceipts(orders: Order[]) {
       </div>
       <div class="flex-between font-large">
         <span class="bold">Remaining Due:</span>
-        <span class="bold" style="color:${o.remaining_balance > 0 ? '#000' : '#000'}; text-decoration: ${o.remaining_balance > 0 ? 'underline' : 'none'};">₹${(o.remaining_balance || 0).toLocaleString()}</span>
+        <span class="bold" style="color:#000; text-decoration: ${pendingAmount > 0 ? 'underline' : 'none'};">₹${pendingFormatted}</span>
       </div>
       <div class="flex-between font-medium">
         <span class="bold">Payment Mode:</span>
@@ -135,6 +194,20 @@ export function printThermalReceipts(orders: Order[]) {
           DELIVERY OTP: <strong>${o.otp}</strong>
         </div>
       ` : ''}
+
+      ${pendingAmount > 0 && upiQrSvg ? `
+        <div class="upi-qr-box">
+          <div class="upi-qr-heading">SCAN &amp; PAY PENDING AMOUNT</div>
+          <div class="upi-qr-amount">₹${pendingFormatted}</div>
+          <div class="upi-qr-wrap">${upiQrSvg}</div>
+          <div class="upi-qr-apps">GPay • PhonePe • Paytm • BHIM • Any UPI App</div>
+          <div class="upi-qr-vpa">UPI: ${MERCHANT_UPI_ID}</div>
+        </div>
+      ` : `
+        <div class="center paid-full-box">
+          ✓ PAID IN FULL — NO BALANCE DUE
+        </div>
+      `}
 
       <div class="divider">================================</div>
       <div class="center footer-text bold">Thank you for choosing Broomies!</div>
@@ -191,6 +264,14 @@ export function printThermalReceipts(orders: Order[]) {
           .cake-photo { max-width: 100%; width: 170px; max-height: 110px; object-fit: cover; border: 2px solid #000; border-radius: 4px; display: block; margin: 0 auto; }
           .notes-box { font-style: italic; border: 1.5px dashed #000; padding: 4px; margin: 3px 0; font-size: 11px; }
           .otp-box { margin: 4px 0; padding: 4px; background: #eee; font-size: 13px; border: 2px solid #000; font-weight: 900; }
+          .upi-qr-box { margin: 6px 0; padding: 6px 4px; border: 2px solid #000; border-radius: 4px; text-align: center; background: #fff; page-break-inside: avoid; }
+          .upi-qr-heading { font-size: 11px; font-weight: 900; letter-spacing: 0.4px; text-transform: uppercase; }
+          .upi-qr-amount { font-size: 16px; font-weight: 900; margin: 2px 0 3px 0; }
+          .upi-qr-wrap { display: flex; justify-content: center; align-items: center; margin: 2px auto; background: #fff; }
+          .upi-qr-svg { width: 156px; height: 156px; display: block; margin: 0 auto; }
+          .upi-qr-apps { font-size: 9.5px; font-weight: 800; margin-top: 3px; }
+          .upi-qr-vpa { font-size: 9px; font-weight: 900; margin-top: 1px; word-break: break-all; }
+          .paid-full-box { margin: 5px 0; padding: 4px; border: 1.5px solid #000; font-size: 11px; font-weight: 900; letter-spacing: 0.3px; }
           .footer-text { font-size: 10px; margin-top: 1px; font-weight: 800; }
           .cut-line { font-size: 9px; text-align: center; margin-top: 8px; margin-bottom: 8px; color: #000; font-weight: 900; }
           @media print {

@@ -232,6 +232,14 @@ export const WhatsAppPopup: React.FC<WhatsAppPopupProps> = ({ order, initialType
             customer_name: order.customer_name,
             item_type: order.item_type,
             quantity: order.quantity,
+            name_on_cake: order.name_on_cake,
+            cake_color: order.cake_color,
+            icing_type: order.icing_type,
+            cake_type: order.cake_type,
+            cake_tier: order.cake_tier,
+            remarks: order.remarks,
+            delivery_type: order.delivery_type,
+            address: order.address || order.delivery_address,
             total_amount: order.total_amount,
             advance_amount: order.advance_amount,
             remaining_balance: order.remaining_balance,
@@ -239,6 +247,7 @@ export const WhatsAppPopup: React.FC<WhatsAppPopupProps> = ({ order, initialType
             delivery_date: order.delivery_date || order.order_date,
             delivery_time_expected: order.delivery_time_expected || order.order_time,
             delivery_partner: order.delivery_partner,
+            delivered_by: order.delivered_by,
             otp: order.otp,
             outlet: order.outlet
           }
