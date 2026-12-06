@@ -2307,11 +2307,14 @@ async function dispatchViaExternalGateway(
       });
 
       if (spec.urlButtonSuffix) {
+        const buttonParam = spec.urlButtonSuffix.startsWith('?') || spec.urlButtonSuffix.startsWith('/')
+          ? spec.urlButtonSuffix
+          : `?${spec.urlButtonSuffix}`;
         components.push({
           type: 'button',
           sub_type: 'url',
           index: '0',
-          parameters: [{ type: 'text', text: spec.urlButtonSuffix }]
+          parameters: [{ type: 'text', text: buttonParam }]
         });
       }
 
@@ -5497,11 +5500,18 @@ apiRouter.delete('/:collection/:id', async (req, res) => {
   }
 });
 
-// GET /pay - Mobile-first HTTPS UPI Payment Page for WhatsApp Delivery & Reminder Links
-app.get('/pay', async (req, res) => {
+// GET /pay (and fallback /payo=... for Meta URL suffix concatenation) - Mobile-first HTTPS UPI Payment Page
+app.get(/^\/pay(?:$|\/|o=|a=|am=|amount=|order=)/i, async (req, res) => {
   try {
-    const rawOrder = String(req.query.o ?? req.query.order ?? '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
-    const rawAmount = Number(req.query.a ?? req.query.am ?? req.query.amount);
+    // Support both standard /pay?o=1052&a=700.00 AND legacy /payo=1052&a=700.00 or /pay/o=1052&a=700.00
+    const pathTail = String(req.path || '').replace(/^\/pay\/?/i, '');
+    const pathParams = pathTail && pathTail.includes('=') ? new URLSearchParams(pathTail) : null;
+
+    const rawOrderParam = req.query.o ?? req.query.order ?? pathParams?.get('o') ?? pathParams?.get('order') ?? '';
+    const rawAmountParam = req.query.a ?? req.query.am ?? req.query.amount ?? pathParams?.get('a') ?? pathParams?.get('am') ?? pathParams?.get('amount') ?? '';
+
+    const rawOrder = String(rawOrderParam).replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
+    const rawAmount = Number(rawAmountParam);
     const validAmount = Number.isFinite(rawAmount) && rawAmount >= 0.01 && rawAmount <= 500000 ? rawAmount : 0;
 
     // Optionally enrich order title from in-memory orders cache (safe display only, never leaks PII like phone/address)
