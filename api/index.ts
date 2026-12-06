@@ -1428,9 +1428,9 @@ const META_ERROR_GUIDE: Record<string, string> = {
   '131047': '24-hour customer service window expired. Freeform text blocked by Meta — an approved Utility template is required to message this customer.',
   '131026': 'Message undeliverable: Recipient phone number is not registered on WhatsApp, has blocked your business, or has an outdated WhatsApp version.',
   '131049': 'Meta frequency cap / healthy ecosystem limit: Meta temporarily paused delivery to protect user experience. Retry later.',
-  '131042': 'Meta Business billing / payment method issue on your WhatsApp Business Account. Check Meta Business Manager Billing.',
+  '131042': 'Meta Business Billing / Payment Method Issue: Meta paused outbound templates on your WhatsApp Business Account (WABA). Open Meta Business Suite → Billing & Payments → WhatsApp Accounts, add/verify your payment card or clear any unpaid balance/RBI e-mandate so delivery resumes immediately.',
   '131048': 'Spam rate limit hit on your Meta Business number. Slow down bulk messaging.',
-  '131056': 'Pair rate limit: Too many messages sent to this same recipient number in a short window. Wait 1 minute and retry.',
+  '131056': 'Pair rate limit: Too many messages sent to this same recipient number in a short window. OMS will automatically retry after a short pause.',
   '131031': 'Meta WhatsApp Business Account is restricted or locked due to policy review.',
   '131030': 'Recipient phone number is not in the Meta Sandbox Allowed List (only applies to Meta test numbers).',
   '132000': 'Template parameter count mismatch between sent variables and the approved Meta template.',
@@ -1440,7 +1440,7 @@ const META_ERROR_GUIDE: Record<string, string> = {
   '132015': 'Template is currently paused by Meta due to low quality rating.',
   '132016': 'Template is disabled by Meta.',
   '132018': 'Invalid template parameter value (contains forbidden newline/tab or >4 consecutive spaces).',
-  '130429': 'Meta API rate limit exceeded. Too many requests per second.',
+  '130429': 'Meta API rate limit hit (too many messages in a short burst). OMS automatically paces sends and queues an automatic retry after 20 seconds.',
   '190': 'Meta Access Token expired or invalid. Generate a fresh Permanent System User Token.',
   '100': 'Invalid Meta API parameter (empty template variable or malformed phone number).'
 };
@@ -1798,7 +1798,44 @@ const BROOMIES_META_TEMPLATES_V2: Array<{
   bodyExample: string[];
   footerText: string;
   urlButton?: { text: string; url: string; exampleUrl: string };
+  quickReplyButtons?: string[];
 }> = [
+  {
+    name: 'broomies_order_confirm_v3',
+    category: 'UTILITY',
+    language: 'en_US',
+    headerType: 'TEXT',
+    headerText: 'Order Confirmed — Broomies Bakery',
+    bodyText:
+      'Hello {{1}},\n\n' +
+      'Thank you for ordering from *Broomies Bakery*! Your order has been received and confirmed.\n\n' +
+      '*Order Details*\n' +
+      '• Order No: *#{{2}}*\n' +
+      '• Item: *{{3}}*\n' +
+      '• Cake Specs: {{4}}\n' +
+      '• Order Type: {{5}}\n' +
+      '• Delivery Slot: *{{6}}*\n' +
+      '• Address / Outlet: {{7}}\n\n' +
+      '*Payment Summary*\n' +
+      '• Total Amount: *Rs.{{8}}*\n' +
+      '• Advance Paid: Rs.{{9}}\n' +
+      '• Balance Due: *Rs.{{10}}*\n\n' +
+      'Please tap a button below to confirm your order details or request any changes. For assistance, call *9266424088* or *9971860845*.',
+    bodyExample: [
+      'Rahul Sharma',
+      '1052',
+      'Belgian Chocolate Truffle 1kg (Qty: 1)',
+      'Message: "Happy Birthday Aarav" | Tier 1',
+      'Home Delivery (Sector 31)',
+      '06 Dec 2026 at 05:30 PM',
+      'House 24, Sector 31, Gurugram',
+      '1200',
+      '500',
+      '700'
+    ],
+    footerText: 'Broomies Bakery • Freshly Handcrafted',
+    quickReplyButtons: ['Confirm Details', 'Need Changes']
+  },
   {
     name: 'broomies_order_confirm_v2',
     category: 'UTILITY',
@@ -1991,42 +2028,38 @@ function buildApprovedMetaTemplateSpecs(
       ctx.advanceAmount,
       ctx.remainingBalance
     ];
-    const v1Params = [
-      ctx.orderNumber,
-      ctx.items,
-      ctx.totalAmount,
-      ctx.advanceAmount,
-      ctx.remainingBalance,
-      ctx.deliveryDate,
-      ctx.deliveryTime
-    ];
+    const previewBase =
+      `Order Confirmed — Broomies Bakery\n\n` +
+      `Hello ${v2Params[0]},\n\n` +
+      `Thank you for ordering from Broomies Bakery! Your order has been received and confirmed.\n\n` +
+      `Order Details\n` +
+      `• Order No: #${v2Params[1]}\n` +
+      `• Item: ${v2Params[2]}\n` +
+      `• Cake Specs: ${v2Params[3]}\n` +
+      `• Order Type: ${v2Params[4]}\n` +
+      `• Delivery Slot: ${v2Params[5]}\n` +
+      `• Address / Outlet: ${v2Params[6]}\n\n` +
+      `Payment Summary\n` +
+      `• Total Amount: Rs.${v2Params[7]}\n` +
+      `• Advance Paid: Rs.${v2Params[8]}\n` +
+      `• Balance Due: Rs.${v2Params[9]}\n\n`;
     return {
       primary: {
+        name: 'broomies_order_confirm_v3',
+        language: 'en_US',
+        params: v2Params,
+        renderedPreview:
+          previewBase +
+          `Please tap a button below to confirm your order details or request any changes. For assistance, call 9266424088 or 9971860845.\n\n` +
+          `[Confirm Details]   [Need Changes]`
+      },
+      fallbackV1: {
         name: 'broomies_order_confirm_v2',
         language: 'en_US',
         params: v2Params,
         renderedPreview:
-          `Order Confirmed — Broomies Bakery\n\n` +
-          `Hello ${v2Params[0]},\n\n` +
-          `Thank you for ordering from Broomies Bakery! Your order has been confirmed.\n\n` +
-          `Order Details\n` +
-          `• Order No: #${v2Params[1]}\n` +
-          `• Item: ${v2Params[2]}\n` +
-          `• Cake Specs: ${v2Params[3]}\n` +
-          `• Order Type: ${v2Params[4]}\n` +
-          `• Delivery Slot: ${v2Params[5]}\n` +
-          `• Address / Outlet: ${v2Params[6]}\n\n` +
-          `Payment Summary\n` +
-          `• Total Amount: Rs.${v2Params[7]}\n` +
-          `• Advance Paid: Rs.${v2Params[8]}\n` +
-          `• Balance Due: Rs.${v2Params[9]}\n\n` +
+          previewBase +
           `For any changes or assistance, please call 9266424088 or 9971860845.`
-      },
-      fallbackV1: {
-        name: 'broomies_order_confirm_v1',
-        language: 'en_US',
-        params: v1Params,
-        renderedPreview: `Thank you for your order from Broomies Bakery! Your order number is #${v1Params[0]}. Item: ${v1Params[1]}. Total Amount: Rs.${v1Params[2]} (Advance Paid: Rs.${v1Params[3]}, Balance Due: Rs.${v1Params[4]}). Scheduled Delivery: ${v1Params[5]} at ${v1Params[6]}. For queries call 9266424088.`
       }
     };
   }
@@ -2260,19 +2293,30 @@ async function dispatchViaExternalGateway(
     const { primary: primarySpec, fallbackV1 } = buildApprovedMetaTemplateSpecs(meta.type || 'custom', ctx, message);
 
     const postMetaMessage = async (bodyPayload: any) => {
-      const res = await fetchWithTimeout(
-        `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
-        {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${accessToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(bodyPayload)
-        }
-      );
-      const data: any = await res.json().catch(() => ({}));
-      return { res, data };
+      const execCall = async () => {
+        const res = await fetchWithTimeout(
+          `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+          {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${accessToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(bodyPayload)
+          }
+        );
+        const data: any = await res.json().catch(() => ({}));
+        return { res, data };
+      };
+
+      // Pace consecutive Meta Cloud API sends by >= 1.5s to prevent 130429 burst rate-limit errors
+      const result = await scheduleMetaApiSend(execCall);
+      const errCode = result.data?.error?.code !== undefined ? String(result.data.error.code) : '';
+      if (!result.res.ok && (result.res.status === 429 || errCode === '130429')) {
+        await new Promise((r) => setTimeout(r, 3000));
+        return scheduleMetaApiSend(execCall);
+      }
+      return result;
     };
 
     const buildTemplatePayload = async (spec: MetaTemplateSpec) => {
@@ -2348,10 +2392,28 @@ async function dispatchViaExternalGateway(
     }
 
     const firstErr = attempt.data?.error || {};
+    const firstErrCode = firstErr.code !== undefined ? String(firstErr.code) : String(attempt.res.status);
     const primaryTemplateError = firstErr.message
       ? `[${firstErr.code || attempt.res.status}] ${firstErr.message}${firstErr.error_data?.details ? ` — ${firstErr.error_data.details}` : ''}`
       : `HTTP ${attempt.res.status}`;
     console.warn(`[Meta Template Warning] Primary template "${primarySpec.name}" failed for +${recipientPhone}:`, primaryTemplateError);
+
+    // Do not hammer Meta with 3 extra fallback calls when the error is account billing, rate limit, or auth
+    if (['131042', '130429', '131048', '131056', '131031', '190', '429'].includes(firstErrCode)) {
+      return {
+        success: false,
+        sentVia: 'Meta Official Cloud API',
+        templateName: primarySpec.name,
+        templateParams: primarySpec.params,
+        templateError: primaryTemplateError,
+        errorCode: firstErrCode,
+        errorTitle: firstErr.error_user_title || firstErr.type || 'Meta Cloud API Error',
+        errorDetails: firstErr.error_data?.details || primaryTemplateError,
+        errorHint: explainMetaError(firstErrCode, firstErr.message),
+        error: firstErr.message || primaryTemplateError || `Meta Cloud API returned HTTP ${attempt.res.status}`,
+        gatewayResponse: attempt.data
+      };
+    }
 
     // Attempt 1B: Seamless fallback to already-APPROVED v1 template if v2 is still under Meta review
     if (fallbackV1 && fallbackV1.name !== primarySpec.name) {
@@ -2612,6 +2674,37 @@ function getWhatsAppConfig() {
 // and auto-dispatches them the instant WhatsApp is re-linked or connected!
 // =========================================================================
 
+// Sequential pacing lock for Meta Cloud API outbound dispatches (>= 1.5s spacing)
+let metaApiSendChain: Promise<void> = Promise.resolve();
+let lastMetaApiSendAt = 0;
+const META_MIN_SEND_GAP_MS = 1500;
+
+function scheduleMetaApiSend<T>(fn: () => Promise<T>): Promise<T> {
+  const run = async (): Promise<T> => {
+    const elapsed = Date.now() - lastMetaApiSendAt;
+    if (lastMetaApiSendAt > 0 && elapsed < META_MIN_SEND_GAP_MS) {
+      await new Promise((r) => setTimeout(r, META_MIN_SEND_GAP_MS - elapsed));
+    }
+    lastMetaApiSendAt = Date.now();
+    return fn();
+  };
+  const next = metaApiSendChain.then(run, run);
+  metaApiSendChain = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+// Synchronous deduplication window for automated order lifecycle notifications (prevents multi-tab bursts)
+const recentWhatsAppLifecycleSends = new Map<string, { at: number; logId?: string }>();
+const WA_LIFECYCLE_DEDUP_MS = 3 * 60 * 1000;
+const WA_DEDUP_TYPES = new Set(['confirm', 'dispatch', 'pickup', 'delivered']);
+
+function pruneRecentLifecycleSends() {
+  const cutoff = Date.now() - WA_LIFECYCLE_DEDUP_MS;
+  for (const [k, v] of recentWhatsAppLifecycleSends.entries()) {
+    if (v.at < cutoff) recentWhatsAppLifecycleSends.delete(k);
+  }
+}
+
 interface WhatsAppPendingItem {
   id: string;
   orderNumber?: number;
@@ -2625,6 +2718,10 @@ interface WhatsAppPendingItem {
   lastAttemptAt?: string;
   lastError?: string;
   directWebUrl?: string;
+  orderData?: Record<string, any>;
+  nextRetryAt?: number;
+  rateLimitRetries?: number;
+  reason?: string;
 }
 
 function enqueueWhatsAppMessage(params: {
@@ -2635,6 +2732,10 @@ function enqueueWhatsAppMessage(params: {
   customerName?: string;
   type?: string;
   directWebUrl?: string;
+  orderData?: Record<string, any>;
+  delayMs?: number;
+  rateLimitRetries?: number;
+  reason?: string;
 }): WhatsAppPendingItem {
   const queueMap = cache['whatsapp_pending_queue']?.map;
   const cleanPhone = String(params.phone).replace(/[^0-9]/g, '');
@@ -2664,7 +2765,11 @@ function enqueueWhatsAppMessage(params: {
     type: msgType,
     createdAt: new Date().toISOString(),
     attempts: 0,
-    directWebUrl: params.directWebUrl
+    directWebUrl: params.directWebUrl,
+    orderData: params.orderData,
+    nextRetryAt: params.delayMs && params.delayMs > 0 ? Date.now() + params.delayMs : undefined,
+    rateLimitRetries: params.rateLimitRetries || 0,
+    reason: params.reason
   };
 
   queueMap?.set(queueId, queueItem);
@@ -2686,6 +2791,7 @@ function enqueueWhatsAppMessage(params: {
   const logEntry = {
     id: logId,
     timestamp: new Date().toISOString(),
+    direction: 'outbound',
     recipient_phone: `+${recipientPhone}`,
     customer_name: params.customerName || 'Customer',
     order_number: ordNum > 0 ? ordNum : undefined,
@@ -2693,8 +2799,10 @@ function enqueueWhatsAppMessage(params: {
     type: msgType,
     status: 'queued',
     message: String(params.message),
-    error: 'WhatsApp unlinked/offline. Safely queued in Outbox; will auto-send the moment WhatsApp is re-linked.',
-    direct_url: params.directWebUrl
+    error: params.reason || 'WhatsApp unlinked/offline. Safely queued in Outbox; will auto-send the moment WhatsApp is re-linked.',
+    direct_url: params.directWebUrl,
+    order_data: params.orderData || undefined,
+    rate_limit_retries: params.rateLimitRetries || 0
   };
   cache['whatsapp_logs']?.map.set(logId, logEntry);
   syncMutationToRTDB('whatsapp_logs', 'set', logId, logEntry).catch(() => {});
@@ -2710,7 +2818,7 @@ function enqueueWhatsAppMessage(params: {
   processBackgroundSyncQueue().catch(() => {});
 
   persistToDisk();
-  console.log(`📦 [WhatsApp Outbox] Queued ${msgType} message for Order #${ordNum || 'Custom'} (${recipientPhone}). Total pending: ${queueMap?.size || 0}`);
+  console.log(`📦 [WhatsApp Outbox] Queued ${msgType} message for Order #${ordNum || 'Custom'} (${recipientPhone})${params.delayMs ? ` [retry in ${Math.round(params.delayMs / 1000)}s]` : ''}. Total pending: ${queueMap?.size || 0}`);
   return queueItem;
 }
 
@@ -2755,6 +2863,10 @@ async function processPendingWhatsAppQueue(): Promise<{
     console.log(`🚀 [WhatsApp Outbox] Auto-dispatching ${items.length} pending messages via ${useApiGateway ? cfg.gatewayType : engine.phoneNumber}...`);
 
     for (const item of items) {
+      if (item.nextRetryAt && Date.now() < item.nextRetryAt) {
+        continue;
+      }
+
       const liveCfg = getWhatsAppConfig();
       const apiReady = isExternalGatewayActive(liveCfg);
       if (!apiReady && !isHoldingLiveSocket()) {
@@ -2769,7 +2881,8 @@ async function processPendingWhatsAppQueue(): Promise<{
             orderId: item.orderId,
             orderNumber: item.orderNumber,
             customerName: item.customerName,
-            type: item.type
+            type: item.type,
+            orderData: item.orderData
           })
         : await sendWhatsAppEngineMessage(item.recipientPhone, item.message);
 
@@ -2802,10 +2915,12 @@ async function processPendingWhatsAppQueue(): Promise<{
           rendered_template_body: metaRes?.renderedTemplateText || undefined,
           template_error: metaRes?.templateError || undefined,
           sent_via: apiReady
-            ? `${metaRes?.sentVia || 'WhatsApp API'} (Outbox Auto-Dispatch)`
+            ? `${metaRes?.sentVia || 'WhatsApp API'} (Outbox Auto-Retry)`
             : `Official WhatsApp (Auto-Dispatched on Reconnect: ${liveState.phoneNumber})`,
           message: item.message,
           direct_url: item.directWebUrl,
+          order_data: item.orderData || undefined,
+          rate_limit_retries: item.rateLimitRetries || 0,
           status_history: [
             {
               status: isMetaDispatch ? 'sent' : 'delivered',
@@ -2909,7 +3024,8 @@ registerOnConnectedListener(async (phone) => {
 });
 
 setInterval(() => {
-  if (isHoldingLiveSocket() && (cache['whatsapp_pending_queue']?.map.size || 0) > 0 && !isFlushingWhatsAppQueue) {
+  const canDispatch = isHoldingLiveSocket() || isExternalGatewayActive(getWhatsAppConfig());
+  if (canDispatch && (cache['whatsapp_pending_queue']?.map.size || 0) > 0 && !isFlushingWhatsAppQueue) {
     processPendingWhatsAppQueue().catch(() => {});
   }
 }, 5000);
@@ -3196,17 +3312,27 @@ apiRouter.post('/whatsapp/sync-v2-templates', async (_req, res) => {
         });
       }
 
+      const buttonDefs: any[] = [];
       if (tpl.urlButton) {
+        buttonDefs.push({
+          type: 'URL',
+          text: tpl.urlButton.text,
+          url: tpl.urlButton.url,
+          example: [tpl.urlButton.exampleUrl]
+        });
+      }
+      if (Array.isArray(tpl.quickReplyButtons) && tpl.quickReplyButtons.length > 0) {
+        for (const label of tpl.quickReplyButtons) {
+          buttonDefs.push({
+            type: 'QUICK_REPLY',
+            text: String(label).slice(0, 25)
+          });
+        }
+      }
+      if (buttonDefs.length > 0) {
         components.push({
           type: 'BUTTONS',
-          buttons: [
-            {
-              type: 'URL',
-              text: tpl.urlButton.text,
-              url: tpl.urlButton.url,
-              example: [tpl.urlButton.exampleUrl]
-            }
-          ]
+          buttons: buttonDefs
         });
       }
 
@@ -3329,6 +3455,122 @@ function recordWebhookEvent(eventObj: Record<string, any>) {
   broadcastMutation({ collection: 'whatsapp_webhook_events', action: 'set', id: evId, data: entry });
 }
 
+// Track last inbound customer message/button tap per phone (last 10 digits) for Meta's 24-hour FREE Customer Service Window
+const inboundCustomerWindowMap = new Map<string, number>();
+const FREE_24H_WINDOW_MS = (23 * 60 + 50) * 60 * 1000; // 23h 50m safety buffer
+
+function normalizePhoneTail10(raw?: string): string {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function recordInboundCustomerWindow(rawPhone: string, tsMs: number = Date.now()) {
+  const tail = normalizePhoneTail10(rawPhone);
+  if (!tail) return;
+  const prev = inboundCustomerWindowMap.get(tail) || 0;
+  if (tsMs > prev) inboundCustomerWindowMap.set(tail, tsMs);
+}
+
+function isWithinFree24hWindow(rawPhone: string): boolean {
+  const tail = normalizePhoneTail10(rawPhone);
+  if (!tail) return false;
+  const now = Date.now();
+  const cached = inboundCustomerWindowMap.get(tail);
+  if (cached && now - cached < FREE_24H_WINDOW_MS) return true;
+  // Also check persisted inbound logs (survives server restarts)
+  const logsMap = cache['whatsapp_logs']?.map;
+  if (logsMap) {
+    let newest = 0;
+    for (const entry of logsMap.values()) {
+      if (!entry || entry.direction !== 'inbound') continue;
+      if (normalizePhoneTail10(entry.recipient_phone) !== tail) continue;
+      const ts = new Date(entry.timestamp || 0).getTime();
+      if (ts > newest) newest = ts;
+    }
+    if (newest > 0) {
+      inboundCustomerWindowMap.set(tail, newest);
+      if (now - newest < FREE_24H_WINDOW_MS) return true;
+    }
+  }
+  return false;
+}
+
+// Sends a ₹0 FREE service reply inside an open 24-hour customer service window (triggered right after customer taps Confirm Details / Need Changes)
+async function sendFreeServiceWindowReply(
+  recipientDigits: string,
+  customerName: string,
+  bodyText: string,
+  replyType: string
+) {
+  const cfg = getWhatsAppConfig();
+  if (!isExternalGatewayActive(cfg) || cfg.gatewayType !== 'meta') return;
+  const gw = cfg.gatewayConfig || {};
+  const phoneNumberId = String(gw.metaPhoneNumberId || '').trim();
+  const accessToken = String(gw.metaAccessToken || '').trim();
+  if (!isSafeGatewayId(phoneNumberId) || !accessToken) return;
+
+  const cleanRecipient = recipientDigits.length === 10 ? `91${recipientDigits}` : recipientDigits;
+  try {
+    const { res, data } = await scheduleMetaApiSend(async () => {
+      const r = await fetchWithTimeout(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(phoneNumberId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: cleanRecipient,
+            type: 'text',
+            text: { preview_url: false, body: bodyText }
+          })
+        }
+      );
+      const d: any = await r.json().catch(() => ({}));
+      return { res: r, data: d };
+    });
+
+    const wamid = data?.messages?.[0]?.id;
+    const nowIso = new Date().toISOString();
+    const logId = `walog-auto-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const logEntry = {
+      id: logId,
+      timestamp: nowIso,
+      direction: 'outbound',
+      recipient_phone: `+${cleanRecipient}`,
+      customer_name: customerName || 'Customer',
+      type: replyType,
+      status: res.ok && wamid ? 'sent' : 'failed',
+      meta_status: res.ok && wamid ? 'accepted' : 'failed',
+      webhook_confirmed: false,
+      meta_message_id: wamid || undefined,
+      delivery_mode: 'service_free_window',
+      free_window_active: true,
+      sent_via: 'Meta Cloud API (FREE ₹0 24h Window Auto-Reply)',
+      message: bodyText,
+      error: res.ok ? undefined : (data?.error?.message || `HTTP ${res.status}`),
+      status_history: [
+        {
+          status: res.ok && wamid ? 'sent' : 'failed',
+          timestamp: nowIso,
+          note: res.ok ? 'Auto-replied inside FREE ₹0 24h customer window' : (data?.error?.message || 'Auto-reply failed')
+        }
+      ]
+    };
+    cache['whatsapp_logs']?.map.set(logId, logEntry);
+    syncMutationToRTDB('whatsapp_logs', 'set', logId, logEntry).catch(() => {});
+    backgroundSyncQueue.push({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry, timestamp: Date.now(), retries: 0 });
+    broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: logEntry });
+    processBackgroundSyncQueue().catch(() => {});
+    persistToDisk();
+  } catch (err) {
+    console.warn('[WhatsApp Free Window Auto-Reply] Failed:', err);
+  }
+}
+
 function findLogByMetaMessageId(wamid?: string, recipientId?: string) {
   const logsMap = cache['whatsapp_logs']?.map;
   if (!logsMap) return null;
@@ -3339,13 +3581,14 @@ function findLogByMetaMessageId(wamid?: string, recipientId?: string) {
       }
     }
   }
-  // Fallback: match most recent outbound log to same phone within last 30 mins if wamid missing
+  // Fallback: match most recent outbound log to same phone within last 30 mins ONLY if it doesn't already belong to a different wamid
   if (recipientId) {
     const cleanTarget = String(recipientId).replace(/[^0-9]/g, '');
     let best: { key: string; entry: any; ts: number } | null = null;
     const cutoff = Date.now() - 30 * 60 * 1000;
     for (const [key, entry] of logsMap.entries()) {
       if (entry?.direction === 'inbound') continue;
+      if (wamid && entry?.meta_message_id && entry.meta_message_id !== wamid) continue;
       const entryDigits = String(entry?.recipient_phone || '').replace(/[^0-9]/g, '');
       const ts = new Date(entry?.timestamp || 0).getTime();
       if (entryDigits && cleanTarget && entryDigits.endsWith(cleanTarget.slice(-10)) && ts >= cutoff) {
@@ -3443,6 +3686,41 @@ function processMetaWebhookPayload(body: any): { statusesProcessed: number; mess
                 ? rawStatus
                 : prev.status;
 
+          // Auto-requeue temporary Meta rate-limit failures (130429 / 131056) with 20s backoff (max 2 auto-retries)
+          let autoRetryScheduled = Boolean(prev.auto_retry_scheduled);
+          const prevRateRetries = Number(prev.rate_limit_retries || 0);
+          if (
+            rawStatus === 'failed' &&
+            (errCode === '130429' || errCode === '131056') &&
+            !autoRetryScheduled &&
+            prevRateRetries < 2 &&
+            prev.direction !== 'inbound' &&
+            prev.type !== 'webhook_sync' &&
+            prev.type !== 'inbound_reply' &&
+            prev.recipient_phone &&
+            prev.message
+          ) {
+            autoRetryScheduled = true;
+            prevHistory.push({
+              status: 'queued',
+              timestamp: new Date().toISOString(),
+              note: `Meta Rate Limit (${errCode}) — auto-retry #${prevRateRetries + 1} scheduled in 20 seconds`
+            });
+            enqueueWhatsAppMessage({
+              phone: prev.recipient_phone,
+              message: String(prev.message),
+              orderNumber: Number(prev.order_number) || undefined,
+              orderId: prev.order_id || undefined,
+              customerName: prev.customer_name || 'Customer',
+              type: prev.type || 'custom',
+              directWebUrl: prev.direct_url,
+              orderData: prev.order_data,
+              delayMs: 20000,
+              rateLimitRetries: prevRateRetries + 1,
+              reason: `Auto-retry #${prevRateRetries + 1} after Meta Rate Limit (${errCode}) — will send in 20s`
+            });
+          }
+
           const updated = {
             ...prev,
             meta_message_id: prev.meta_message_id || wamid || undefined,
@@ -3450,6 +3728,7 @@ function processMetaWebhookPayload(body: any): { statusesProcessed: number; mess
             meta_status: rawStatus,
             webhook_confirmed: true,
             webhook_updated_at: new Date().toISOString(),
+            auto_retry_scheduled: autoRetryScheduled || undefined,
             ...(rawStatus === 'sent' ? { sent_at: eventTime } : {}),
             ...(rawStatus === 'delivered' ? { delivered_at: eventTime } : {}),
             ...(rawStatus === 'read' ? { read_at: eventTime, delivered_at: prev.delivered_at || eventTime } : {}),
@@ -3554,6 +3833,7 @@ function processMetaWebhookPayload(body: any): { statusesProcessed: number; mess
         if (isDup) continue;
 
         webhookRuntimeStats.inboundMessages += 1;
+        recordInboundCustomerWindow(fromDigits, new Date(msgTime).getTime() || Date.now());
         recordWebhookEvent({
           kind: 'inbound_message',
           wamid,
@@ -3575,9 +3855,9 @@ function processMetaWebhookPayload(body: any): { statusesProcessed: number; mess
           meta_status: 'received',
           webhook_confirmed: true,
           meta_message_id: wamid || undefined,
-          sent_via: 'Customer WhatsApp Reply (Meta Webhook)',
+          sent_via: 'Customer WhatsApp Reply (24h FREE Window Opened)',
           message: textBody,
-          status_history: [{ status: 'received', timestamp: msgTime, note: 'Customer reply received via Meta Webhook' }]
+          status_history: [{ status: 'received', timestamp: msgTime, note: 'Customer reply received via Meta Webhook — 24h FREE messaging window active!' }]
         };
         cache['whatsapp_logs']?.map.set(logId, inboundEntry);
         syncMutationToRTDB('whatsapp_logs', 'set', logId, inboundEntry).catch(() => {});
@@ -3590,6 +3870,24 @@ function processMetaWebhookPayload(body: any): { statusesProcessed: number; mess
           retries: 0
         });
         broadcastMutation({ collection: 'whatsapp_logs', action: 'set', id: logId, data: inboundEntry });
+
+        // Instant FREE (₹0) service auto-reply when customer taps "Confirm Details" or "Need Changes"
+        const normalizedTap = textBody.trim().toLowerCase();
+        if (normalizedTap === 'confirm details' || normalizedTap === 'yes, details correct') {
+          sendFreeServiceWindowReply(
+            fromDigits,
+            senderName,
+            `Thank you ${senderName}! Your *Broomies Bakery* order details are confirmed. We will notify you right here as soon as your order is ready / out for delivery.`,
+            'confirm_ack'
+          ).catch(() => {});
+        } else if (normalizedTap === 'need changes' || normalizedTap === 'need some changes') {
+          sendFreeServiceWindowReply(
+            fromDigits,
+            senderName,
+            `Got it ${senderName}! Please reply here with the exact changes you need in your *Broomies Bakery* order (cake message, timing, flavour, or address), or call us at *9266424088* / *9971860845*. Our team will update it right away.`,
+            'change_request_ack'
+          ).catch(() => {});
+        }
         messagesProcessed++;
       }
     }
@@ -4419,7 +4717,17 @@ apiRouter.post('/whatsapp/config', (req, res) => {
 // 7. POST /api/whatsapp/send - Real send via local socket OR live peer relay, gateway, or Outbox
 apiRouter.post('/whatsapp/send', async (req, res) => {
   try {
-    const { phone, message, orderId, orderNumber, customerName, type = 'custom', strictAuto = false, orderData } = req.body || {};
+    const {
+      phone,
+      message,
+      orderId,
+      orderNumber,
+      customerName,
+      type = 'custom',
+      strictAuto = false,
+      forceResend = false,
+      orderData
+    } = req.body || {};
     if (!phone || !message) {
       const failLogId = `walog-err-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
       const failLog = {
@@ -4471,6 +4779,54 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
       return res.status(400).json({ success: false, error: phoneCheck.error, log: failLog });
     }
 
+    const recipientPhone = phoneCheck.normalized;
+
+    // Atomic server-side deduplication for automated lifecycle messages (stops multi-tab 2x-4x duplicate bursts)
+    let dedupKey: string | null = null;
+    if (!forceResend && WA_DEDUP_TYPES.has(String(type)) && (orderNumber || orderId)) {
+      pruneRecentLifecycleSends();
+      const orderRefKey = orderNumber ? `n:${Number(orderNumber)}` : `id:${String(orderId)}`;
+      dedupKey = `${orderRefKey}:${recipientPhone}:${type}`;
+      const existingMem = recentWhatsAppLifecycleSends.get(dedupKey);
+      if (existingMem && Date.now() - existingMem.at < WA_LIFECYCLE_DEDUP_MS) {
+        console.log(`🛡️ [WhatsApp Dedup] Skipped duplicate automated "${type}" for Order #${orderNumber || orderId} (+${recipientPhone})`);
+        return res.json({
+          success: true,
+          deduplicated: true,
+          queued: false,
+          message: 'Duplicate automated WhatsApp dispatch skipped (already sent for this order).'
+        });
+      }
+      // Also verify persisted logs in case server restarted within the last 3 minutes
+      const cutoff = Date.now() - WA_LIFECYCLE_DEDUP_MS;
+      const logsMap = cache['whatsapp_logs']?.map;
+      if (logsMap) {
+        for (const entry of logsMap.values()) {
+          if (!entry || entry.direction === 'inbound') continue;
+          if (entry.type !== type) continue;
+          if (entry.status === 'failed') continue;
+          const entryTs = new Date(entry.timestamp || 0).getTime();
+          if (!entryTs || entryTs < cutoff) continue;
+          const sameOrder =
+            (orderNumber && Number(entry.order_number) === Number(orderNumber)) ||
+            (orderId && entry.order_id === orderId);
+          const entryDigits = String(entry.recipient_phone || '').replace(/[^0-9]/g, '');
+          if (sameOrder && entryDigits.endsWith(recipientPhone.slice(-10))) {
+            recentWhatsAppLifecycleSends.set(dedupKey, { at: entryTs, logId: entry.id });
+            console.log(`🛡️ [WhatsApp Dedup] Skipped duplicate automated "${type}" for Order #${orderNumber || orderId} (matched recent log ${entry.id})`);
+            return res.json({
+              success: true,
+              deduplicated: true,
+              queued: false,
+              message: 'Duplicate automated WhatsApp dispatch skipped (already sent for this order).'
+            });
+          }
+        }
+      }
+      // Reserve synchronously before any await so concurrent multi-tab requests cannot race
+      recentWhatsAppLifecycleSends.set(dedupKey, { at: Date.now() });
+    }
+
     const isRelayHop = req.headers['x-wa-relay-hop'] === '1';
     if (!isRelayHop && !isHoldingLiveSocket()) {
       await syncPeerAndCloudState().catch(() => {});
@@ -4478,7 +4834,6 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
 
     const cfg = getWhatsAppConfig();
     let engine = getEngineState();
-    const recipientPhone = phoneCheck.normalized;
     const directWebUrl = `https://wa.me/${recipientPhone}?text=${encodeURIComponent(message)}`;
     const isGatewayConfigured = isExternalGatewayActive(cfg);
 
@@ -4674,6 +5029,8 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
     let apiRes: ExternalDispatchResult | null = null;
     const isMetaGateway = Boolean(isGatewayConfigured && cfg.gatewayType === 'meta');
 
+    const free24hWindowActive = isMetaGateway && isWithinFree24hWindow(recipientPhone);
+
     // Priority 1: Connected External WhatsApp API Gateway (Zero Logout)
     if (isGatewayConfigured) {
       apiRes = await dispatchViaExternalGateway(cfg, recipientPhone, message, {
@@ -4683,12 +5040,16 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
         type,
         orderData
       });
-      sentVia = apiRes.sentVia;
+      sentVia = free24hWindowActive
+        ? `${apiRes.sentVia} • FREE 24h Window (₹0)`
+        : apiRes.sentVia;
       if (apiRes.success) {
         realDeliverySuccess = true;
       } else {
         sendError = apiRes.error || 'WhatsApp API dispatch failed';
-        if (!strictAuto) {
+        if (dedupKey) recentWhatsAppLifecycleSends.delete(dedupKey);
+        const isBillingHardBlock = apiRes.errorCode === '131042' || apiRes.errorCode === '190';
+        if (!strictAuto && !isBillingHardBlock) {
           enqueueWhatsAppMessage({
             phone: recipientPhone,
             message: String(message),
@@ -4696,7 +5057,11 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
             orderId: orderId || undefined,
             customerName: customerName || 'Customer',
             type,
-            directWebUrl
+            directWebUrl,
+            orderData,
+            delayMs: apiRes.errorCode === '130429' || apiRes.errorCode === '131056' ? 20000 : 10000,
+            rateLimitRetries: apiRes.errorCode === '130429' || apiRes.errorCode === '131056' ? 1 : 0,
+            reason: apiRes.errorHint || `Auto-retry queued after temporary API error (${apiRes.errorCode || 'network'})`
           });
         }
       }
@@ -4759,6 +5124,8 @@ apiRouter.post('/whatsapp/send', async (req, res) => {
       sent_via: sentVia,
       device_number: engine.phoneNumber || cfg.phoneNumber || undefined,
       direct_url: directWebUrl,
+      order_data: orderData || undefined,
+      rate_limit_retries: 0,
       status_history: [
         {
           status: initialStatus,

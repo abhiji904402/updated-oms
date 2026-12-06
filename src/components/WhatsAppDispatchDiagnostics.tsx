@@ -66,6 +66,8 @@ export interface WhatsAppLogEntry {
   read_at?: string;
   failed_at?: string;
   pricing_category?: string;
+  order_data?: Record<string, any>;
+  auto_retry_scheduled?: boolean;
   status_history?: WhatsAppStatusStep[];
 }
 
@@ -522,7 +524,9 @@ export const WhatsAppDispatchDiagnostics: React.FC<Props> = ({
           orderId: log.order_id,
           customerName: log.customer_name,
           type: log.type && log.type !== 'webhook_sync' && log.type !== 'inbound_reply' ? log.type : 'confirm',
-          strictAuto: true
+          orderData: log.order_data,
+          strictAuto: true,
+          forceResend: true
         })
       });
       const data = await res.json();
@@ -574,8 +578,52 @@ export const WhatsAppDispatchDiagnostics: React.FC<Props> = ({
 
   const isWebhookLive = Boolean(webhookInfo?.stats?.lastVerifiedAt || (webhookInfo?.stats?.statusUpdates || 0) > 0 || (webhookInfo?.stats?.inboundMessages || 0) > 0);
 
+  const metaBillingBlockedLogs = useMemo(
+    () => logs.filter((l) => getEffectiveStatus(l) === 'failed' && String(l.error_code || '') === '131042'),
+    [logs]
+  );
+
+  const metaRateLimitLogs = useMemo(
+    () => logs.filter((l) => getEffectiveStatus(l) === 'failed' && ['130429', '131056'].includes(String(l.error_code || ''))),
+    [logs]
+  );
+
   return (
     <div className="space-y-4">
+      {metaBillingBlockedLogs.length > 0 && (
+        <div className="bg-rose-950/85 border-2 border-rose-500/60 rounded-3xl p-4 sm:p-5 shadow-2xl space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-500/20 border border-rose-400/50 text-rose-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm sm:text-base font-black text-rose-100">
+                  Meta WhatsApp Billing Hold Detected (Error #131042 — {metaBillingBlockedLogs.length} message{metaBillingBlockedLogs.length > 1 ? 's' : ''} blocked)
+                </h3>
+                <p className="text-xs text-rose-200/90 mt-1 leading-relaxed">
+                  Meta has paused outbound WhatsApp templates on your WABA account due to a payment method or unpaid balance issue (e.g. declined card, missing card, or pending RBI e-mandate). Fix your payment card in <strong>Meta Business Suite → Billing &amp; Payments → WhatsApp Accounts</strong> so customer messages &amp; QR payment links resume immediately.
+                </p>
+              </div>
+            </div>
+            <a
+              href="https://business.facebook.com/billing_hub/accounts"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shrink-0 self-start sm:self-center"
+            >
+              <span>Open Meta Billing</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+          {metaRateLimitLogs.length > 0 && (
+            <p className="text-[11px] text-amber-200/90 pt-2 border-t border-rose-500/30">
+              Note: {metaRateLimitLogs.length} message{metaRateLimitLogs.length > 1 ? 's' : ''} also hit Meta Rate Limit (#130429). Server-side deduplication, 1.5s send pacing, and automatic 20s backoff retries are active.
+            </p>
+          )}
+        </div>
+      )}
+
       {/* ================================================================= */}
       {/* 1. META WEBHOOK SETUP & LIVE DIAGNOSTIC RECEIVER PANEL            */}
       {/* ================================================================= */}

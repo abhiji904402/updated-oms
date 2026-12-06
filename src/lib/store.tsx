@@ -2447,7 +2447,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     pushToSheet(updated, 'update');
 
-    // Trigger WhatsApp automation when status transitions to out_for_delivery or a new Rider is assigned
+    // Trigger WhatsApp automation cleanly on actual lifecycle transitions
     const partnerNewlyAssigned =
       Boolean(effectivePartner && effectivePartner !== 'Unassigned' && effectivePartner !== target.delivery_partner);
     if (
@@ -2455,10 +2455,11 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (partnerNewlyAssigned && effectiveStatus === 'out_for_delivery')
     ) {
       triggerWhatsAppBackgroundMessage(updated, 'dispatch');
+    } else if (isPickup && updates.status === 'ready' && target.status !== 'ready') {
+      triggerWhatsAppBackgroundMessage(updated, 'pickup');
     } else if (updates.status === 'delivered' && target.status !== 'delivered') {
-      if (isPickup) {
-        triggerWhatsAppBackgroundMessage(updated, 'delivered');
-      } else if (updated.delivery_confirmation_pending) {
+      triggerWhatsAppBackgroundMessage(updated, 'delivered');
+      if (!isPickup && updated.delivery_confirmation_pending) {
         playRiderDeliveredChime();
       }
     }
@@ -2609,14 +2610,15 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
     pushToSheet(updated, 'update');
 
-    // Trigger WhatsApp automation in background
-    if (status === 'out_for_delivery') {
+    // Trigger WhatsApp automation in background on actual status transitions
+    const isPickupOrder = String(target.delivery_type || '').toLowerCase().trim() === 'pickup';
+    if (status === 'out_for_delivery' && target.status !== 'out_for_delivery') {
       triggerWhatsAppBackgroundMessage(updated, 'dispatch');
-    } else if (status === 'delivered') {
-      const isPickupOrder = String(target.delivery_type || '').toLowerCase().trim() === 'pickup';
-      if (isPickupOrder) {
-        triggerWhatsAppBackgroundMessage(updated, 'delivered');
-      } else {
+    } else if (status === 'ready' && target.status !== 'ready' && isPickupOrder) {
+      triggerWhatsAppBackgroundMessage(updated, 'pickup');
+    } else if (status === 'delivered' && target.status !== 'delivered') {
+      triggerWhatsAppBackgroundMessage(updated, 'delivered');
+      if (!isPickupOrder) {
         playRiderDeliveredChime();
       }
     }
@@ -2695,6 +2697,9 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     pushToSheet(updatedOrder, 'update');
     playRiderDeliveredChime();
+    if (targetOrder.status !== 'delivered') {
+      triggerWhatsAppBackgroundMessage(updatedOrder, 'delivered');
+    }
 
     // Update delivery partner total deliveries count
     const effectiveRiderName = updatedDeliveryPartner || riderName;
@@ -2713,7 +2718,7 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     showNotification(`🚀 Order #${targetOrder.order_number} marked delivered by ${deliveredBy}! (30m confirmation countdown started)`);
     return { success: true, message: 'Order marked delivered!' };
-  }, [session.name, session.role, session.deliveryPartnerId, showNotification, pushToSheet, handleFirestoreWriteError]);
+  }, [session.name, session.role, session.deliveryPartnerId, showNotification, pushToSheet, handleFirestoreWriteError, triggerWhatsAppBackgroundMessage]);
 
   const confirmRiderDelivery = useCallback((id: string, isAutoConfirm: boolean = false) => {
     const targetOrder = ordersRef.current.find((o) => o.id === id);
@@ -2773,7 +2778,10 @@ export const OMSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const finalConfirmedOrder = { ...targetOrder, ...confirmedPayload } as Order;
     pushToSheet(finalConfirmedOrder, 'update');
-    triggerWhatsAppBackgroundMessage(finalConfirmedOrder, 'delivered');
+    // Only send 'delivered' WhatsApp if the order wasn't already marked delivered earlier (prevents multi-tab 30m auto-confirm duplicate bursts)
+    if (targetOrder.status !== 'delivered') {
+      triggerWhatsAppBackgroundMessage(finalConfirmedOrder, 'delivered');
+    }
 
     if (isAutoConfirm) {
       showNotification(`⏰ 30m Timer Expired: Order #${targetOrder.order_number} auto-confirmed & moved to Delivered History!`);
